@@ -33,7 +33,7 @@ lint:
   enabled:
     - zizmor@1.33.1
     # pinact 5 accepts only --format, but the Trunk plugin release passes -format.
-    - pinact@4.1.1
+    - pinact@5.0.2
     - dotenv-linter@4.0.0
     - hadolint@2.15.1
     - markdownlint@0.50.1
@@ -41,7 +41,7 @@ lint:
     - actionlint@1.7.12
     - bandit@1.9.4
     - black@26.10.1
-    - checkov@3.4.11
+    - checkov@3.4.12
     - git-diff-check
     - prose-check
     - isort@9.0.2
