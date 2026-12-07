@@ -18,15 +18,17 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import DefaultClause, FetchedValue, Table, UniqueConstraint
 from sqlalchemy.sql.schema import NULL_UNSPECIFIED
-from tests.factories import make_platform, make_rom
+from tests.factories import make_platform, make_rom, make_save
 
 import models
+from config.config_manager import config_manager as cm
+from handler.auth.rom_visibility import UNRESTRICTED
 from handler.database import db_collection_handler, db_rom_handler
 from handler.database.base_handler import sync_engine
 from models.base import BaseModel
 from models.collection import Collection, SmartCollection
 from models.platform import Platform
-from models.rom import FULL_PATH_HASH_LENGTH, Rom, compute_full_path_hash
+from models.rom import FULL_PATH_HASH_LENGTH, Rom, RomFile, compute_full_path_hash
 from models.user import User
 from utils.database import (
     AUTOGENERATE_EXEMPT_INDEX_NAMES,
@@ -258,6 +260,16 @@ def _replay(connection: sa.Connection, filename: str) -> None:
         ("0148_rom_age_limits.py", "permission_groups"),
         ("0148_rom_age_limits.py", "users"),
         ("0151_state_content_hash.py", "states"),
+        ("0157_rom_custom_sort_key_flag.py", "roms"),
+        ("0161_save_channels.py", "channels"),
+        ("0161_save_channels.py", "snapshots"),
+        ("0161_save_channels.py", "snapshot_states"),
+        ("0161_save_channels.py", "snapshot_pins"),
+        ("0161_save_channels.py", "device_channel_sync"),
+        ("0161_save_channels.py", "saves"),
+        ("0161_save_channels.py", "states"),
+        ("0161_save_channels.py", "screenshots"),
+        ("0161_save_channels.py", "rom_files"),
     ],
 )
 def test_a_revision_replayed_over_the_migrated_schema_is_a_no_op(
@@ -391,7 +403,8 @@ def test_the_cross_user_smart_scopes_revision_empties_only_those_caches(
         db_collection_handler.add_collection(
             Collection(
                 name=name, description="", user_id=admin_user.id, is_public=is_public
-            )
+            ),
+            visibility=UNRESTRICTED,
         )
         for name, is_public in (("Secret", False), ("Shared", True))
     )
@@ -519,6 +532,42 @@ def test_the_search_titles_revision_reverses_replays_and_fills(platform: Platfor
     assert expected[first.id] == "\x1ffinal fantasy vii\x1fff7\x1f"
 
 
+def test_the_sibling_groups_revision_reverses_replays_and_backfills(
+    platform: Platform,
+):
+    """0162 groups a chain of different provider ids into one game."""
+    migration = _load_migration("0162_rom_sibling_groups.py")
+    first = make_rom(platform, "Chain (USA)", igdb_id=10)
+    bridge = make_rom(platform, "Chain (Europe)", igdb_id=10, ss_id=20)
+    last = make_rom(platform, "Chain (Japan)", ss_id=20)
+
+    with sync_engine.begin() as connection:
+        before = _schema_of(connection, "rom_sibling_groups")
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+            assert not sa.inspect(connection).has_table("rom_sibling_groups")
+            migration.downgrade()
+
+            migration.upgrade()
+            migration.upgrade()
+
+        groups = connection.execute(
+            sa.text("SELECT rom_id, group_id FROM rom_sibling_groups")
+        ).all()
+        siblings = connection.execute(
+            sa.text("SELECT sibling_rom_id FROM sibling_roms WHERE rom_id = :id"),
+            {"id": first.id},
+        ).all()
+
+        assert _schema_of(connection, "rom_sibling_groups") == before
+    assert dict(groups) == {
+        first.id: first.id,
+        bridge.id: first.id,
+        last.id: first.id,
+    }
+    assert sorted(row[0] for row in siblings) == sorted([bridge.id, last.id])
+
+
 def test_the_rom_file_title_ids_revision_reverses_and_replays():
     migration = _load_migration("0147_rom_file_title_ids.py")
 
@@ -534,6 +583,91 @@ def test_the_rom_file_title_ids_revision_reverses_and_replays():
             migration.upgrade()
 
         assert _schema_of(connection, "rom_files") == before
+
+
+def test_the_save_channels_revision_reverses_and_replays():
+    migration = _load_migration("0161_save_channels.py")
+    tables = ("saves", "states", "screenshots", "rom_files")
+    created = (
+        "channels",
+        "snapshots",
+        "snapshot_states",
+        "snapshot_pins",
+        "device_channel_sync",
+    )
+
+    with sync_engine.begin() as connection:
+        before = {table: _schema_of(connection, table) for table in tables + created}
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+            inspector = sa.inspect(connection)
+            assert not any(inspector.has_table(table) for table in created)
+            assert not has_column(connection, "saves", "identity_hash")
+            assert not has_column(connection, "states", "emulator_version")
+            assert not has_column(connection, "screenshots", "save_id")
+            for column in (
+                "raw_serial",
+                "sigil_features",
+                "n64_header",
+                "n64_md5",
+                "n64_md5_n64",
+                "playlist_title_ids",
+            ):
+                assert not has_column(connection, "rom_files", column)
+
+            migration.downgrade()
+            migration.upgrade()
+            migration.upgrade()
+
+        after = {table: _schema_of(connection, table) for table in tables + created}
+
+    assert after == before
+
+
+def test_the_save_channels_revision_files_slotted_saves_under_channels(
+    rom: Rom, admin_user: User
+):
+    migration = _load_migration("0161_save_channels.py")
+    db_rom_handler.add_rom_file(
+        RomFile(rom_id=rom.id, file_name="game.sfc", file_path="p", file_size_bytes=8)
+    )
+    autosave = make_save(rom, admin_user, "a.srm", slot="autosave")
+    tagged = make_save(rom, admin_user, "b.srm", slot="Run [2026-01-01_00-00-00]")
+    recased = make_save(rom, admin_user, "d.srm", slot="run [2026-02-01_00-00-00]")
+    backup = make_save(rom, admin_user, "c.srm", slot=None)
+    with sync_engine.begin() as connection:
+        connection.execute(sa.text("UPDATE saves SET channel_id = NULL"))
+        connection.execute(sa.text("DELETE FROM channels"))
+
+    def links(connection: sa.Connection) -> dict[int, str | None]:
+        rows = connection.execute(
+            sa.text(
+                "SELECT s.id, c.label FROM saves s "
+                "LEFT JOIN channels c ON c.id = s.channel_id"
+            )
+        )
+        return dict(rows.all())
+
+    with sync_engine.begin() as connection:
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+            first = links(connection)
+            migration.upgrade()
+            channels: int = connection.execute(
+                sa.text("SELECT COUNT(*) FROM channels")
+            ).scalar_one()
+
+        assert links(connection) == first
+
+    run_label = first[tagged.id]
+    assert run_label is not None and run_label.lower() == "run"
+    assert first == {
+        autosave.id: "default",
+        tagged.id: run_label,
+        recased.id: run_label,
+        backup.id: None,
+    }
+    assert channels == 2
 
 
 def test_the_age_limits_revision_reverses_replays_and_fills(platform: Platform):
@@ -1376,3 +1510,50 @@ def test_the_ownerless_own_only_revision_keeps_each_rows_access(admin_user: User
         ("logs", "read", False, False),
         ("devices", "write", True, True),
     }
+
+
+def test_the_custom_sort_key_revision_flags_keys_no_name_derives(
+    platform: Platform,
+):
+    """0157 marks a key custom when the legacy rule would not derive it."""
+    migration = _load_migration("0157_rom_custom_sort_key_flag.py")
+    derived = make_rom(platform, "Die Hard Arcade")
+    english = make_rom(platform, "Die Siedler")
+    custom = make_rom(platform, "Le Mans 24 Hours")
+
+    with sync_engine.begin() as connection:
+        connection.execute(
+            sa.text("UPDATE roms SET name_sort_key = :key WHERE id = :id"),
+            [
+                # Derived by the multilingual rule, and by 0084's English one.
+                {"id": derived.id, "key": "hard arcade"},
+                {"id": english.id, "key": "die siedler"},
+                {"id": custom.id, "key": "mans le 000000000024 hours"},
+            ],
+        )
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+            migration.upgrade()
+
+        flags: dict[int, bool] = dict(
+            connection.execute(
+                sa.text(
+                    "SELECT id, name_sort_key_custom FROM roms WHERE id IN (:a, :b, :c)"
+                ),
+                {"a": derived.id, "b": english.id, "c": custom.id},
+            ).all()
+        )
+    assert not flags[derived.id]
+    assert not flags[english.id]
+    assert flags[custom.id]
+
+
+def test_the_sort_key_backfill_keeps_its_original_rule(mocker):
+    """0084 fills keys the way it always has, whatever the configured articles."""
+    migration = _load_migration("0084_add_roms_search_index.py")
+    mocker.patch.object(cm.config, "SORT_ARTICLES", ["der", "die", "das"])
+
+    assert migration._sort_key("Die Hard Arcade") == "die hard arcade"
+    assert (
+        migration._sort_key("The Legend of Zelda 2") == "legend of zelda 000000000002"
+    )

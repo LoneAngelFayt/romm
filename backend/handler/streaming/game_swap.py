@@ -16,7 +16,8 @@ from config import STREAMING_LAUNCH_TIMEOUT, STREAMING_SAVE_TIMEOUT
 from endpoints.responses.streaming import SwapPhasePayload
 from handler.redis_handler import async_cache
 from handler.streaming.config import ResolvedContainer, containers_for_platform
-from handler.streaming.session_store import StreamingSession, push_to_user
+from handler.streaming.notices import push_to_user
+from handler.streaming.session_store import StreamingSession
 from models.rom import Rom
 
 SwapPhase = Literal["saving", "launching", "ready", "failed"]

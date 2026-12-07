@@ -22,6 +22,7 @@ from handler.streaming.config import (
     container_for_session,
     containers_by_key,
 )
+from handler.streaming.notices import record_termination
 from handler.streaming.session_store import (
     DRAIN_MARKER_TTL,
     DiscSwap,
@@ -32,7 +33,6 @@ from handler.streaming.session_store import (
     drop_drain_marker,
     hold_drain_marker,
     hold_session_claim,
-    record_termination,
     release_own_session,
     replace_session_if,
     restore_drained_session,
@@ -140,6 +140,9 @@ async def pull_exit_saves(
     settled: bool,
     disc_file_id: int | None = None,
     disc_swaps: list[DiscSwap] | None = None,
+    base_save_id: int | None = None,
+    base_save_hash: str | None = None,
+    base_without_state: bool = False,
 ) -> None:
     """The RQ job behind `collect_exit_saves`, which lets the next claim through
     however the pull ended."""
@@ -156,6 +159,9 @@ async def pull_exit_saves(
             settled=settled,
             disc_file_id=disc_file_id,
             disc_swaps=disc_swaps or [],
+            base_save_id=base_save_id,
+            base_save_hash=base_save_hash,
+            base_without_state=base_without_state,
         )
     finally:
         await saves.clear_save_pull_pending(saves.SavePullMark(user_id, rom_id, token))
@@ -215,6 +221,9 @@ async def collect_exit_saves(
                 "settled": settled,
                 "disc_file_id": session_disc_id(session),
                 "disc_swaps": session_disc_swaps(session),
+                "base_save_id": session.get("restored_save_id"),
+                "base_save_hash": session.get("restored_save_hash"),
+                "base_without_state": session.get("restored_without_state", False),
             },
             job_timeout=saves.SAVE_PULL_TTL_SECONDS,
             result_ttl=0,
@@ -384,6 +393,27 @@ async def record_play_session(session: StreamingSession) -> None:
         log.exception("failed to record play session")
 
 
+async def close_session_record(session_key: str, session: StreamingSession) -> None:
+    """Credit a finished session's playtime and take it off the activity board."""
+    await record_play_session(session)
+    await clear_session_activity(session_key, session)
+
+
+async def _stop_and_collect(
+    container: ResolvedContainer,
+    session: StreamingSession,
+    session_key: str,
+    pull_mark: saves.SavePullMark | None,
+    *,
+    save: bool = True,
+) -> None:
+    """Run every teardown's steps, in order, once it holds the container."""
+    stopped = await quiesce_container(container, session, save=save)
+    await close_session_record(session_key, session)
+    await collect_exit_state(container, session, stopped.state_slot)
+    await collect_exit_saves(container, session, pull_mark, settled=stopped.settled)
+
+
 async def teardown_released_session(
     container: ResolvedContainer,
     session: StreamingSession,
@@ -445,14 +475,7 @@ async def teardown_released_session(
 
         # The marker, or the claim it could not replace, holds the container
         # throughout, so no concurrent claim can interleave.
-        stopped = await quiesce_container(container, session, save=save)
-
-        await record_play_session(session)
-        await clear_session_activity(session_key, session)
-
-        # Awaited, not spawned: the claim is released below.
-        await collect_exit_state(container, session, stopped.state_slot)
-        await collect_exit_saves(container, session, pull_mark, settled=stopped.settled)
+        await _stop_and_collect(container, session, session_key, pull_mark, save=save)
         # The pull clears it from here.
         pull_mark = None
 
@@ -526,11 +549,7 @@ async def teardown_abandoned_session(
                 session, session_key, ended_by=None, reason="abandoned"
             )
         stopping = True
-        stopped = await quiesce_container(container, session)
-        await record_play_session(session)
-        await clear_session_activity(session_key, session)
-        await collect_exit_state(container, session, stopped.state_slot)
-        await collect_exit_saves(container, session, pull_mark, settled=stopped.settled)
+        await _stop_and_collect(container, session, session_key, pull_mark)
         pull_mark = None
     except Exception:
         log.exception("abandoned session teardown failed, key=%s", session_key)

@@ -1,14 +1,13 @@
 """Tests for the MobyGames metadata handler."""
 
-import json
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from adapters.services.mobygames_types import MobyGame
+from handler.fixture_store import PS1_SERIAL_TABLE
 from handler.metadata import moby_handler
-from handler.metadata.base_handler import PS1_SERIAL_INDEX_KEY
 from handler.metadata.moby_handler import (
     PS1_MOBY_ID,
     PS2_MOBY_ID,
@@ -16,7 +15,6 @@ from handler.metadata.moby_handler import (
     SWITCH_MOBY_ID,
     MobyGamesHandler,
 )
-from handler.redis_handler import async_cache
 from models.platform import Platform
 from models.rom import Rom
 
@@ -38,7 +36,7 @@ class TestSonySerialFilenames:
                 "handler.metadata.moby_handler.MobyGamesHandler.is_enabled",
                 return_value=True,
             ),
-            patch.object(async_cache, "hget", new_callable=AsyncMock) as mock_hget,
+            patch("handler.metadata.base_handler.fixture_get") as mock_get,
             patch.object(
                 MobyGamesHandler,
                 "_search_rom",
@@ -46,12 +44,12 @@ class TestSonySerialFilenames:
                 return_value=None,
             ),
         ):
-            mock_hget.return_value = json.dumps({"title": "Gran Turismo"})
+            mock_get.return_value = {"title": "Gran Turismo"}
             result = await handler.get_rom(
                 Rom(fs_name="SCUS-94163.bin"), "SCUS-94163.bin", PS1_MOBY_ID
             )
 
-        mock_hget.assert_awaited_once_with(PS1_SERIAL_INDEX_KEY, "SCUS-94163")
+        mock_get.assert_called_once_with(PS1_SERIAL_TABLE, "SCUS-94163")
         assert result.get("name") == "Gran Turismo"
         assert result["moby_id"] is None
 
@@ -286,10 +284,27 @@ class TestGetRom:
             ),
         }
         # The search drops the tags and is lowercased.
-        assert list_games.await_args_list[0].kwargs == {
+        assert list_games.call_args_list[0].kwargs == {
             "platform_ids": [SNES],
             "title": "zelda",
         }
+
+    async def test_the_html_description_becomes_plain_text(
+        self, moby: tuple[MobyGamesHandler, AsyncMock]
+    ):
+        handler, list_games = moby
+        list_games.by_title["zelda"] = [
+            {
+                **_game(2, "Zelda"),
+                "description": "<p>Save <i>Hyrule</i> &amp; Zelda.</p><p>Again.</p>",
+            }
+        ]
+
+        result = await handler.get_rom(
+            Rom(fs_name="Zelda (USA).sfc"), "Zelda (USA).sfc", SNES
+        )
+
+        assert result["summary"] == "Save Hyrule & Zelda.\n\nAgain."
 
     async def test_empty_fields_are_left_out(
         self, moby: tuple[MobyGamesHandler, AsyncMock]
@@ -331,7 +346,7 @@ class TestGetRom:
         )
 
         assert result["moby_id"] == 5
-        assert [c.kwargs["title"] for c in list_games.await_args_list] == [
+        assert [c.kwargs["title"] for c in list_games.call_args_list] == [
             "zelda: link's awakening",
             "Link's Awakening",
         ]
