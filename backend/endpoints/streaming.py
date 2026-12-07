@@ -1159,7 +1159,9 @@ async def save_and_exit_session(
     await lifecycle.start_exit_save_pull(container, session, settled=settled)
 
     # Sync the exit save to the library. With wait=false the broker save may
-    # still be running; the pull blocks on the broker until it finishes.
+    # still be running; the pull blocks on the broker until it finishes. An
+    # exit that already answered (settled) is final, so a state it did not
+    # save is not there to pull, whatever wait said.
     rom_id = session.get("rom_id")
     pull_state = (
         states.pull_state_to_library(
@@ -1169,7 +1171,7 @@ async def save_and_exit_session(
             effective_slot,
             disc_file_id=session_disc_id(session),
         )
-        if isinstance(rom_id, int) and (saved or not effective_wait)
+        if isinstance(rom_id, int) and (saved or (not effective_wait and not settled))
         else None
     )
 
@@ -1202,7 +1204,7 @@ async def save_and_exit_session(
                         session_key, pull_state, token, session
                     )
                 )
-    elif effective_wait:
+    elif effective_wait or settled:
         # Broker confirmed the save+kill is done and there is no state coming
         # back, the key can go now.
         released = await release_own_session(session_key, session)
