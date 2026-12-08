@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => ({
   saveAndExitKeepalive: vi.fn(),
   loadState: vi.fn(),
   saveState: vi.fn(),
+  swapGame: vi.fn(),
   setVolume: vi.fn(),
   container: null as Record<string, unknown> | null,
   capabilities: {} as Record<string, unknown>,
@@ -69,6 +70,7 @@ vi.mock("@/services/api/streaming", () => ({
     fetchStatePicks: mocks.fetchStatePicks,
     loadState: mocks.loadState,
     saveState: mocks.saveState,
+    swapGame: mocks.swapGame,
     setVolume: mocks.setVolume,
   },
   isMemoryCardImportDetail: () => false,
@@ -624,6 +626,7 @@ type UserState = DetailedRom["all_user_states"][number];
 type StreamVm = {
   onPlay: () => Promise<void>;
   performStop: () => Promise<void>;
+  handleSwapGame: (romId: number) => Promise<void>;
   performSaveAndExit: () => Promise<void>;
   handleSaveState: () => Promise<void>;
   handleLoadState: () => Promise<void>;
@@ -1747,5 +1750,108 @@ describe("Stream volume over the broker", () => {
     await vi.advanceTimersByTimeAsync(1000);
 
     expect(mocks.setVolume).not.toHaveBeenCalled();
+  });
+});
+
+describe("Stream in-session game swap", () => {
+  beforeEach(() => {
+    mocks.claimSession.mockResolvedValue(CLAIM);
+  });
+
+  async function playing() {
+    const wrapper = await launch({ picker: false });
+    await vmOf(wrapper).onPlay();
+    await launchReady();
+    await flushPromises();
+    return wrapper;
+  }
+
+  function swapPhase(payload: Record<string, unknown>): void {
+    const handler = mocks.socketHandlers["streaming:swap-phase"]!;
+    expect(handler).toBeTypeOf("function");
+    handler({ platform: "gba", ...CLAIM, ...payload });
+  }
+
+  it("shows the phase of this claim's swap", async () => {
+    const wrapper = await playing();
+    swapPhase({ phase: "saving" });
+    await flushPromises();
+    expect(wrapper.find(".r-stream__swap-overlay").text()).toContain(
+      "play.swap-phase-saving",
+    );
+    swapPhase({ phase: "launching" });
+    await flushPromises();
+    expect(wrapper.find(".r-stream__swap-overlay").text()).toContain(
+      "play.swap-phase-launching",
+    );
+  });
+
+  it("ignores another claim's swap", async () => {
+    const wrapper = await playing();
+    swapPhase({ phase: "saving", claimed_at: "2026-01-01T00:00:00" });
+    await flushPromises();
+    expect(wrapper.find(".r-stream__swap-overlay").exists()).toBe(false);
+  });
+
+  it("tells the host when a swap failed", async () => {
+    await playing();
+    swapPhase({ phase: "failed", detail: "The save failed" });
+    expect(mocks.snackbar.error).toHaveBeenCalledWith("The save failed", {
+      timeout: 6000,
+    });
+  });
+
+  it("follows the room to the new game's title", async () => {
+    await playing();
+    mocks.getRom.mockClear();
+    mocks.getRom.mockResolvedValue({ data: romWith([], undefined, undefined) });
+    swapPhase({ phase: "ready", rom_id: 99 });
+    await flushPromises();
+    expect(mocks.getRom).toHaveBeenCalledWith({ romId: 99 });
+  });
+  it("keeps the phase and shows no snackbar when the request gets no answer", async () => {
+    const wrapper = await playing();
+    mocks.swapGame.mockRejectedValue(new Error("Network Error"));
+    await vmOf(wrapper).handleSwapGame(99);
+    await flushPromises();
+    expect(wrapper.find(".r-stream__swap-overlay").exists()).toBe(true);
+    expect(mocks.snackbar.error).not.toHaveBeenCalled();
+  });
+
+  it("clears the overlay after the request answers even without a push", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const wrapper = await playing();
+      mocks.getRom.mockResolvedValue({
+        data: romWith([], undefined, undefined),
+      });
+      mocks.swapGame.mockResolvedValue({
+        data: {
+          status: "ok",
+          platform: "gba",
+          container: "c",
+          rom_id: 99,
+          rom_name: "x",
+        },
+      });
+      await vmOf(wrapper).handleSwapGame(99);
+      await flushPromises();
+      expect(wrapper.find(".r-stream__swap-overlay").exists()).toBe(true);
+      vi.advanceTimersByTime(1600);
+      await flushPromises();
+      expect(wrapper.find(".r-stream__swap-overlay").exists()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps saving under the new platform when the new rom cannot be loaded", async () => {
+    mocks.saveAndExit.mockResolvedValue({ released: true, saved: true });
+    const wrapper = await playing();
+    mocks.getRom.mockRejectedValue(new Error("nope"));
+    swapPhase({ phase: "ready", rom_id: 99, platform: "snes" });
+    await flushPromises();
+    wrapper.unmount();
+    expect(mocks.saveAndExit.mock.calls[0]![0]).toBe("snes");
   });
 });
