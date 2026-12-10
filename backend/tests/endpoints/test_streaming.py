@@ -1,10 +1,12 @@
 import asyncio
+import http.client
 import io
 import json
 import logging
 import re
 import threading
 import time
+import urllib.error
 import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -4928,7 +4930,9 @@ def test_save_and_exit_without_a_rom_drains_only_briefly(
         with (
             patch(
                 "handler.streaming.commands.save_and_exit",
-                return_value=commands.SaveAndExitOutcome(True, 10, True),
+                # What a per-emulator broker reports for wait=false: saved,
+                # but still writing, so not settled.
+                return_value=commands.SaveAndExitOutcome(True, 10, False),
             ),
             patch("handler.streaming.background.spawn_sync_task") as spawn,
         ):
@@ -9627,6 +9631,197 @@ def test_a_webstation_save_and_exit_takes_one_answer_only_once_its_exit_answers(
     assert fetch.call_count == attempts
 
 
+def _exit_refused(detail: str):
+    """A broker.request stub whose exit answers 409 with `detail`."""
+
+    def answer(_container, path, *args, **kwargs):
+        if "/exit" in path:
+            raise urllib.error.HTTPError(
+                path,
+                409,
+                "Conflict",
+                http.client.HTTPMessage(),
+                io.BytesIO(json.dumps({"detail": detail}).encode()),
+            )
+        return {}
+
+    return answer
+
+
+def _exit_unreachable(_container, path, *args, **kwargs):
+    if "/exit" in path:
+        raise TimeoutError("timed out")
+    return {}
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (_exit_refused("no active session"), webstation.NO_SESSION_EXIT),
+        (_exit_refused("another session operation is in progress"), None),
+        (_exit_refused("not json at all"), None),
+        (_exit_unreachable, None),
+    ],
+)
+def test_a_webstation_exit_reads_only_a_missing_session_as_already_ended(
+    rom: Rom, failure: Any, expected: dict[str, Any] | None
+):
+    """A broker restarted under the claim has nothing left to stop or save, but
+    an exit refused while another operation runs leaves the game going."""
+    container = _resolved(_webstation_for(rom))
+    with patch("handler.streaming.broker.request", side_effect=failure):
+        assert webstation.exit_session(container, slot=10) == expected
+
+
+def test_a_background_webstation_save_and_exit_with_no_broker_session_skips_the_state_pull(
+    client, access_token, rom: Rom
+):
+    """A broker with no session has no state to give back, so asking for one
+    only retries a 409 until the attempts run out."""
+    container = _webstation_for(rom)
+    spawned: list[object] = []
+    with _streaming(container):
+        _claim_webstation_ok(client, access_token, rom.id)
+        with (
+            patch(
+                "handler.streaming.broker.request",
+                side_effect=_exit_refused("no active session"),
+            ),
+            patch("handler.streaming.states.fetch_state_file") as fetch_state,
+            patch(
+                "handler.streaming.saves.fetch_save_archive", return_value=None
+            ) as fetch_saves,
+            patch(
+                "handler.streaming.background.spawn_sync_task",
+                side_effect=spawned.append,
+            ),
+        ):
+            r = client.post(
+                f"/api/streaming/sessions/{rom.platform_slug}/save-and-exit",
+                json={"slot": 0, "wait": False},
+                headers=_auth(access_token),
+            )
+            asyncio.run(_run_spawned(spawned))
+        raw = _session_raw(container)
+    assert r.status_code == 200
+    assert r.json()["released"] is True
+    assert r.json()["saved"] is False
+    fetch_state.assert_not_called()
+    assert fetch_saves.call_count == 1
+    assert raw is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_exit_refused("another session operation is in progress"), _exit_unreachable],
+)
+def test_a_background_webstation_save_and_exit_that_got_no_report_keeps_pulling_the_state(
+    client, access_token, rom: Rom, monkeypatch, failure: Any
+):
+    """An exit refused mid-operation or lost on the wire may still have a game
+    writing a state, so the pull keeps asking as it always did."""
+    monkeypatch.setattr(broker, "PULL_RETRY_DELAY", 0)
+    spawned: list[object] = []
+    with _streaming(_webstation_for(rom)):
+        _claim_webstation_ok(client, access_token, rom.id)
+        with (
+            patch("handler.streaming.broker.request", side_effect=failure),
+            patch(
+                "handler.streaming.states.fetch_state_file", return_value=None
+            ) as fetch_state,
+            patch("handler.streaming.saves.fetch_save_archive", return_value=None),
+            patch(
+                "handler.streaming.background.spawn_sync_task",
+                side_effect=spawned.append,
+            ),
+        ):
+            r = client.post(
+                f"/api/streaming/sessions/{rom.platform_slug}/save-and-exit",
+                json={"slot": 0, "wait": False},
+                headers=_auth(access_token),
+            )
+            asyncio.run(_run_spawned(spawned))
+    assert r.status_code == 200
+    assert fetch_state.call_count == broker.PULL_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    ("exit_report", "pulled_slot"),
+    [
+        ({"state_saved": False, "state_slot": None}, None),
+        ({"state_saved": True, "state_slot": 10}, 10),
+    ],
+)
+def test_a_background_webstation_save_and_exit_pulls_only_a_state_its_exit_saved(
+    client,
+    access_token,
+    rom: Rom,
+    exit_report: dict[str, Any],
+    pulled_slot: int | None,
+):
+    """The exit answered once it was done, so its report is final even when the
+    player did not wait for it."""
+    container = _webstation_for(rom)
+    with _streaming(container):
+        _claim_webstation_ok(client, access_token, rom.id)
+        with (
+            patch(
+                "handler.streaming.webstation.exit_session", return_value=exit_report
+            ),
+            patch("handler.streaming.states.pull_state_to_library") as pull_state,
+            _spawns_nothing(),
+        ):
+            r = client.post(
+                f"/api/streaming/sessions/{rom.platform_slug}/save-and-exit",
+                json={"slot": 0, "wait": False},
+                headers=_auth(access_token),
+            )
+    assert r.status_code == 200
+    if pulled_slot is None:
+        pull_state.assert_not_called()
+        assert _session_raw(container) is None
+    else:
+        assert pull_state.call_args.args[3] == pulled_slot
+
+
+@pytest.mark.parametrize("admin_wide", [False, True])
+def test_a_teardown_with_no_broker_session_pulls_saves_once_and_no_state(
+    client, access_token, rom: Rom, admin_wide: bool
+):
+    """Release and force-release stop the container the same way, and a broker
+    with no session answers that stop at once with nothing in flight."""
+    container = _webstation_for(rom)
+    spawned: list[object] = []
+    with _streaming(container):
+        _claim_webstation_ok(client, access_token, rom.id)
+        with (
+            patch(
+                "handler.streaming.broker.request",
+                side_effect=_exit_refused("no active session"),
+            ),
+            patch("handler.streaming.states.fetch_state_file") as fetch_state,
+            patch(
+                "handler.streaming.saves.fetch_save_archive", return_value=None
+            ) as fetch_saves,
+            patch(
+                "handler.streaming.background.spawn_sync_task",
+                side_effect=spawned.append,
+            ),
+        ):
+            path = (
+                "/api/streaming/sessions"
+                if admin_wide
+                else f"/api/streaming/sessions/{rom.platform_slug}"
+            )
+            r = client.delete(path, headers=_auth(access_token))
+            asyncio.run(_run_spawned(spawned))
+        raw = _session_raw(container)
+    assert r.status_code == 200
+    fetch_state.assert_not_called()
+    assert fetch_saves.call_count == 1
+    assert raw is None
+
+
 def test_a_release_keeps_asking_while_the_emulator_flushes(
     client, access_token, rom: Rom
 ):
@@ -10928,7 +11123,7 @@ def test_a_webstation_exit_carries_slot_zero_rather_than_dropping_it(rom: Rom):
     """Slot 0 is this broker's working slot, so it has to reach the request:
     omitting it would silently fall back to the broker's own default."""
     container = _webstation_for(rom)
-    with patch("handler.streaming.broker.request_safe", return_value={}) as req:
+    with patch("handler.streaming.broker.request", return_value={}) as req:
         webstation.exit_session(_resolved(container), slot=0)
         assert "slot=0" in req.call_args[0][1]
         assert "save=0" not in req.call_args[0][1]
