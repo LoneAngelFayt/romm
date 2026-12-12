@@ -188,6 +188,8 @@ async def run_launch(
         archive_path, restored_save_id, restored_save_hash, restored_without_state
     )
 
+    firmware: webstation.FirmwarePayload | None = None
+
     def activate(archive: str | None) -> Any:
         return webstation.activate(
             container,
@@ -209,11 +211,15 @@ async def run_launch(
             ),
             memory_card_synced=memory_card_synced,
             multiplayer=multiplayer,
+            firmware=firmware,
         )
 
     try:
         # Wrapped in asyncio.to_thread because urllib is synchronous.
         if container.is_webstation:
+            firmware = await asyncio.to_thread(
+                webstation.firmware_payload, rom.platform_id, container.library_path
+            )
             launch_result, restored = await launch_with_fallback(
                 container, user.id, rom, restored, native_fallback, activate
             )

@@ -2157,6 +2157,7 @@ async def _swap_in(
         return webstation.swap_in(
             target,
             emulator=target.emulator,
+            user=request.user,
             rom=launch.rom_body(
                 rom, rom_name, rom.platform_slug, rom_path, languages.rom_language(rom)
             ),
@@ -2170,8 +2171,12 @@ async def _swap_in(
                 else None
             ),
             memory_card_synced=card is not None,
+            firmware=firmware,
         )
 
+    firmware = await asyncio.to_thread(
+        webstation.firmware_payload, rom.platform_id, target.library_path
+    )
     try:
         report, restored = await launch.launch_with_fallback(
             target,
