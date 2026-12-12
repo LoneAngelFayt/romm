@@ -264,6 +264,7 @@ class SwapCandidatesResponse(BaseModel):
     candidates: list[SwapCandidateSchema]
 
 
+# `saving` the old game, `launching` the new one, then `ready` or `failed`.
 SwapPhase = Literal["saving", "launching", "ready", "failed"]
 
 
@@ -273,7 +274,6 @@ class SwapPhasePayload(BaseModel):
     platform: str
     container: str
     claimed_at: str
-    # `saving` the old game, `launching` the new one, then `ready` or `failed`.
     phase: SwapPhase
     rom_id: int | None = None
     rom_name: str | None = None

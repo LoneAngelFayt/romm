@@ -99,9 +99,8 @@ class StreamingSession(TypedDict, total=False):
     core_tier: str | None
     disc_file_id: int | None
     disc_swaps: list[StoredDiscSwap]
-    # The broker's id for the game now running in the room, which names its
-    # save archive. Absent for the room's first game, whose id is the room's
-    # (`broker_session_id`); a game swapped in gets `<room>-g<n>`.
+    # The broker's id for the running game, which names its save archive.
+    # Absent for the room's first game, whose id is `broker_session_id`.
     game_id: str | None
     # When the running game started, for its playtime; absent means the claim's.
     game_started_at: str
@@ -651,11 +650,7 @@ def broker_session_id(session: StreamingSession) -> str | None:
 
 
 def session_game_id(session: StreamingSession) -> str | None:
-    """The broker's id for the game the session runs, which names its archive.
-
-    The room's first game shares the room's id, so a record no swap has
-    touched answers with `broker_session_id`.
-    """
+    """The broker's id for the running game; the room's first game uses the room's."""
     value = session.get("game_id")
     return str(value) if value else broker_session_id(session)
 

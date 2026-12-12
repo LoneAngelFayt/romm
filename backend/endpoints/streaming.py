@@ -922,11 +922,9 @@ async def _plan_resume(
     picked_save: Save | None = None,
     save_foreign: bool = False,
 ) -> _ResumePlan:
-    """Decide how the picked state and save reach this container.
+    """Decide how the picked state and save reach this container, for a claim or a swap.
 
-    Shared by the claim and the in-session game swap, so a swap resumes exactly
-    as pressing Play on that game would. Raises 400 when the container cannot
-    take the pick, and the 503 `require_import_spec` raises when it can't be asked.
+    Raises 400 when the container cannot take the pick, and 503 when it can't be asked.
     """
     # An archive-resume container's newest archive carries only the newest capture,
     # so any other state and save pairing needs the state imported.
@@ -1794,7 +1792,7 @@ async def swap_disc(
     return SwapDiscResponse(status="ok", file_id=req.file_id, platform=platform)
 
 
-# ── In-session game swap (romm-broker#107) ───────────────────────────────────
+# ── In-session game swap ────────────────────────────────────────────────────────────────
 
 
 async def _host_claim(
@@ -1803,11 +1801,7 @@ async def _host_claim(
     container_key: str | None,
     claimed_at: str | None,
 ) -> tuple[ResolvedContainer, str, StreamingSession]:
-    """The caller's own game claim on a container that can swap games.
-
-    Only the host changes the game: an admin driving someone else's session
-    gets the same 403 as anyone else, since the room is the host's party.
-    """
+    """The caller's own claim on a container that can swap games; admins get 403 too."""
     container, session_key, session = await access.require_claim(
         platform, request, container_key, claimed_at
     )
@@ -1865,14 +1859,10 @@ async def swap_candidates(
     container_key: ContainerQuery = None,
     claimed_at: ClaimedAtQuery = None,
 ) -> SwapCandidatesResponse:
-    """The games of a collection the host can swap the room to.
+    """The games of a collection the host can swap the room to, read live on every call.
 
-    Read from the database on every call, never from a snapshot, so a game an
-    editor adds mid-session shows up on the next fetch. Only the collection id
-    is remembered on the session, for swap-game's re-check. Each game says
-    whether it is `swappable` and, when not, why: `current_game`,
-    `not_on_this_station` (no entry of this container serves its platform) or
-    `emulator_cannot_swap` (the running emulator has no game swap).
+    Each game says whether it is `swappable` and, when not, why: `current_game`,
+    `not_on_this_station` or `emulator_cannot_swap`.
     """
     container, session_key, session = await _host_claim(
         platform, request, container_key, claimed_at
@@ -1939,18 +1929,13 @@ async def _swap_out_and_collect(
 ) -> StreamingSession:
     """Save and stop the running game, then file what it left, as an exit does.
 
-    The state the swap-out saved is pulled before this returns, because the
-    broker keeps it only until the next game launches. The save archive is
-    matched on the outgoing game's own id, never the room's.
-
     Returns:
         The session as it stands between the two games.
 
     Raises:
-        HTTPException: the broker's refusal, with the game still running and
-            the session row untouched; or 502 when the stopped game's memory
-            card could not be filed, with the room left between games and
-            `memory_card_id` kept on the row so an exit retries it.
+        HTTPException: the broker's refusal, with the game still running; or
+            502 when the memory card could not be filed, with the room left
+            between games and `memory_card_id` kept so an exit retries it.
     """
     # route-errors: raises 400, 409, 502, 503
     report = await asyncio.to_thread(webstation.swap_out, container, slot)
@@ -2014,14 +1999,9 @@ async def _settle_outgoing_card(
 ) -> bool:
     """File the stopped game's memory card and blank the slot, as an exit does.
 
-    The next game's hydrate wipes the slot and lays the user's stored card,
-    so a card that was not filed first would be lost.
-
     Returns:
-        False only when this container syncs whole cards and the session's
-        card could not be filed; the caller must not swap in then, and must
-        keep `memory_card_id` on the row so an exit retries the evacuation.
-        True otherwise, including when there is no card to file.
+        False when the session's card could not be filed, so the caller must
+        not swap in; True otherwise, including when there is no card to file.
     """
     if not container.memory_card_sync:
         return True
@@ -2182,7 +2162,7 @@ async def _swap_in(
     return _SwappedIn(report, resumed, card, restored_fields, state_core)
 
 
-def _failure_detail(exc: Exception) -> str:
+def _swap_failure_detail(exc: Exception) -> str:
     """What a failed swap phase tells the host's tabs."""
     if isinstance(exc, HTTPException):
         return str(exc.detail)
@@ -2227,18 +2207,11 @@ async def swap_game(
     container_key: ContainerQuery = None,
     claimed_at: ClaimedAtQuery = None,
 ) -> SwapGameResponse:
-    """Change the game inside the running room; nobody has to rejoin.
+    """Change the game inside the running room, host only, without anyone rejoining.
 
-    Host only (403 for anyone else). The target must be a ROM the host may
-    play (404 otherwise) whose platform this container serves (400 otherwise),
-    and still be in the collection the host picked from (409 "no longer in the
-    collection"). The running game is saved and stopped first; if that fails
-    the game keeps running, the session is unchanged and the broker's error is
-    returned. The next game then launches with the same resume rule as
-    pressing Play on it. Progress goes to the host's tabs as
-    `streaming:swap-phase`. A failed launch, or a memory card that could not
-    be filed (502), leaves the room waiting between games, so the host can
-    pick another game or exit.
+    If saving the running game fails, it keeps running and the session is
+    unchanged. A failed launch leaves the room between games, so the host can
+    pick another game or exit. Progress goes out as `streaming:swap-phase`.
 
     Args:
         req: the next game, an optional state of it to resume, and the slot
@@ -2349,7 +2322,7 @@ async def swap_game(
                 "failed",
                 phase_rom,
                 phase_name,
-                _failure_detail(exc),
+                _swap_failure_detail(exc),
             )
             raise
         finally:

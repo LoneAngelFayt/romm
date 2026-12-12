@@ -14608,7 +14608,13 @@ def _collection_of(owner: User, *roms: Rom) -> Collection:
     return collection
 
 
-def _candidates(client, token, platform: str, collection_id: int, can_swap=True):
+def _candidates(
+    client: TestClient,
+    token: str,
+    platform: str,
+    collection_id: int,
+    can_swap: bool = True,
+) -> httpx2.Response:
     with patch(
         "handler.streaming.webstation.session_status",
         return_value={"active": True, "supports_game_swap": can_swap},
@@ -14659,7 +14665,9 @@ def _swap_broker(
         yield _SwapBroker(swap_out, swap_in, pull_state, phases)
 
 
-def _swap(client, token, platform: str, rom_id: int, **params: Any):
+def _swap(
+    client: TestClient, token: str, platform: str, rom_id: int, **params: Any
+) -> httpx2.Response:
     return client.post(
         f"/api/streaming/sessions/{platform}/swap-game",
         json={"rom_id": rom_id},
@@ -14669,8 +14677,7 @@ def _swap(client, token, platform: str, rom_id: int, **params: Any):
 
 
 def test_archive_match_is_exact_on_the_game_id():
-    """A room's later game is `<room>-g1`, so a prefix match on the room id
-    would also take the later game's archive (Tech Lead N1, HOM-1952)."""
+    """A room's later game is `<room>-g1`, which a prefix match would also take."""
     assert saves.archive_belongs_to("room-1700000000.zip", "room")
     assert not saves.archive_belongs_to("room-g1-1700000000.zip", "room")
     assert saves.archive_belongs_to("room-g1-1700000000.zip", "room-g1")
@@ -14841,9 +14848,8 @@ def _card_hydrate() -> Iterator[None]:
 def test_swap_game_stops_when_the_memory_card_could_not_be_saved(
     client, access_token, admin_user
 ):
-    """Swap-in would lay the user's older stored card over the one in the
-    container, so a card that was not filed must stop the swap (R2). The row
-    keeps the card id, so an exit from between games retries the evacuation."""
+    """Swap-in would lay an older stored card over the unfiled one, so the swap
+    stops and the row keeps the card id for an exit to retry."""
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     collection = _collection_of(admin_user, game_a, game_b)
@@ -15187,7 +15193,7 @@ def test_exit_after_a_swap_files_the_second_games_archive_under_its_rom(
         ]
         stored: list[tuple[int, bytes]] = []
 
-        async def _store(_user, rom, _emulator, content):
+        async def _store(_user: User, rom: Rom, _emulator: str, content: bytes) -> bool:
             stored.append((rom.id, content))
             return True
 

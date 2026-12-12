@@ -490,10 +490,7 @@ def swap_in(
 ) -> dict[str, Any]:
     """POST /swap-in: launch the next game into the room a swap-out left waiting.
 
-    The body is activate's without the room fields, so the game launches
-    exactly as a claim launches it. Raises HTTPException the same way
-    activate does; a broker 409 (not between two games, or the last game's
-    emulator still running) arrives as a 502 naming it.
+    Raises HTTPException as activate does; a broker 409 arrives as a 502 naming it.
     """
     body, core = _game_body(
         container,

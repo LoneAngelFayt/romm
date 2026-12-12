@@ -97,11 +97,9 @@ async def wait_for_save_pull(
 
 
 def archive_belongs_to(name: str, game_id: str) -> bool:
-    """Whether a webstation export is the save archive of exactly this game.
+    """Whether a webstation export is exactly this game's `<game_id>-<unix time>.zip`.
 
-    The broker names each game's archive `<game_id>-<unix time>.zip`, and a
-    game swapped into a room gets `<room id>-g<n>` as its id, so a prefix match
-    on the room id would also take every later game's archive.
+    A swapped-in game's id is `<room id>-g<n>`, so a prefix match would take it too.
     """
     return re.fullmatch(rf"{re.escape(game_id)}-\d+\.zip", name) is not None
 
@@ -116,10 +114,8 @@ def fetch_save_archive(
     """
     if container.is_webstation:
         # Exit already built the delta archive and left it on the container,
-        # named `<game_id>-<time>.zip` after the game that produced it. Matching
-        # the whole name is what keeps an archive a previous pull failed to
-        # collect from being filed under this session's player, and keeps a
-        # room's later game (`<room>-g1-<time>.zip`) from passing for its first.
+        # named after the game that produced it. The exact match keeps a stale
+        # archive or a room's later game from being filed under this one.
         if not broker_session_id:
             return None
         for export in webstation.exports(container):

@@ -1,12 +1,4 @@
-"""Changing the game inside a running streaming room (romm-broker#107).
-
-The room lives in one broker, so a swap keeps the claim, the container and
-everyone connected to it, and only replaces the game: the broker saves and
-stops the running one (swap-out), RomM files what it left behind exactly as it
-does after an exit, then the broker launches the next game into the same room
-(swap-in). This module holds the parts of that which are not the route itself:
-the per-room swap lock, the picker's candidate reasons and the phase push.
-"""
+"""The swap lock, picker reasons and phase push of an in-session game swap."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -22,16 +14,15 @@ from models.rom import Rom
 # Why the picker greys a game out. Machine-readable, so the frontend words them.
 SwapRefusal = Literal["current_game", "not_on_this_station", "emulator_cannot_swap"]
 
-# One swap per room at a time. The TTL covers a save, the pulls and two
-# launches (a refused default save boots again); a backend that dies mid-swap
-# frees the room once it lapses instead of locking the host out for good.
+# The TTL covers a save, the pulls and two launches (a refused default save
+# boots again), so a backend that dies mid-swap frees the room once it lapses.
 _SWAP_LOCK_KEY_PREFIX = "romm:streaming:swapping:"
 _SWAP_LOCK_TTL_SECONDS = STREAMING_SAVE_TIMEOUT + 2 * STREAMING_LAUNCH_TIMEOUT + 180
 
 
 @asynccontextmanager
 async def swap_lock(session_key: str) -> AsyncIterator[bool]:
-    """Hold the room's swap lock; yields False when another swap of it runs."""
+    """Hold the room's swap lock, yielding False when another swap holds it."""
     async with nx_gate(
         f"{_SWAP_LOCK_KEY_PREFIX}{session_key}", _SWAP_LOCK_TTL_SECONDS
     ) as entered:
@@ -41,11 +32,7 @@ async def swap_lock(session_key: str) -> AsyncIterator[bool]:
 def entry_on_station(
     platform: str, container: ResolvedContainer
 ) -> ResolvedContainer | None:
-    """The config entry this container serves the platform with, if any.
-
-    The entry, not the running game's, carries the emulator and card settings
-    the next game launches with.
-    """
+    """The entry this container serves the platform with, if any."""
     return next(
         (c for c in containers_for_platform(platform) if c.key == container.key),
         None,
@@ -84,7 +71,7 @@ async def push_phase(
     rom_name: str | None,
     detail: str | None = None,
 ) -> None:
-    """Tell the host's tabs where a swap is. Best-effort, like every push."""
+    """Tell the host's tabs where a swap is, best-effort like every push."""
     await push_to_user(
         session.get("user_id"),
         "streaming:swap-phase",
