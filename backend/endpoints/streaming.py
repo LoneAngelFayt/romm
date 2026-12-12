@@ -2040,14 +2040,14 @@ _SESSION_ENDED = "The session ended during the game swap"
 async def _write_swap_row(
     session_key: str, session: StreamingSession, changes: StreamingSession
 ) -> StreamingSession | None:
-    """Write a swap's changes to the row while the claim is still the host's.
+    """Write a swap's changes to the session while the claim is still the host's.
 
     Returns:
-        The stored row, or None when the write was contended.
+        The stored session, or None when the write was contended.
 
     Raises:
         HTTPException: 404 when the claim was released or replaced mid-swap,
-            so nothing more is laid on a container that is no longer the host's.
+            so nothing more goes onto a container that is no longer the host's.
     """
     try:
         stored = await mutate_session(
@@ -2061,7 +2061,7 @@ async def _write_swap_row(
 
 
 class _SwappedIn(NamedTuple):
-    """What a swap-in launched, for the session row and the response."""
+    """What a swap-in launched, for the stored session and the response."""
 
     report: dict[str, Any]
     # Whether the picked state was put back; None when none was picked.
@@ -2254,7 +2254,7 @@ async def swap_game(
             states.resolve_resume_state, request.user.id, rom, target, req.state_id
         )
 
-    # Before the swap-out, so a pick this station cannot resume never stops
+    # Before the swap-out, so a state this station cannot resume never stops
     # the running game.
     plan = await _plan_resume(
         request.user.id,
@@ -2272,7 +2272,7 @@ async def swap_game(
                 status_code=409, detail="A game swap is already running"
             )
         # Read again under the lock: a swap that finished while this request
-        # waited has changed the game and the row.
+        # waited has changed the game and the stored session.
         current = await get_live_session(session_key)
         if current is None or not same_claim(current, session):
             raise HTTPException(status_code=404, detail=_SESSION_ENDED)
