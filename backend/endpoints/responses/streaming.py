@@ -243,6 +243,12 @@ class SwapGameResponse(BaseModel):
     resume: bool | None = None
 
 
+# Why the picker greys a game out. These are codes; the frontend writes the text.
+SwapRefusal = Literal[
+    "current_game", "not_on_this_station", "hidden_from_guests", "emulator_cannot_swap"
+]
+
+
 class SwapCandidateSchema(BaseModel):
     """One game of the chosen collection, as listed in the in-session picker."""
 
@@ -251,9 +257,9 @@ class SwapCandidateSchema(BaseModel):
     platform: str
     path_cover_small: str | None = None
     swappable: bool
-    # Why the game cannot be picked: `current_game`, `not_on_this_station` or
-    # `emulator_cannot_swap`. None when the game is swappable.
-    reason: str | None = None
+    # Why the game cannot be picked; None when the game is swappable.
+    # `hidden_from_guests` means a player in the room cannot see it.
+    reason: SwapRefusal | None = None
 
 
 class SwapCandidatesResponse(BaseModel):

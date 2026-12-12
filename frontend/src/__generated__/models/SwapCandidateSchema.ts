@@ -11,6 +11,6 @@ export type SwapCandidateSchema = {
     platform: string;
     path_cover_small?: (string | null);
     swappable: boolean;
-    reason?: (string | null);
+    reason?: ('current_game' | 'not_on_this_station' | 'hidden_from_guests' | 'emulator_cannot_swap' | null);
 };
 

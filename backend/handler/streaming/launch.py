@@ -6,7 +6,8 @@ progress behind it reach the player over the socket instead.
 """
 
 import asyncio
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple
 
 from fastapi import HTTPException
 
@@ -55,6 +56,82 @@ def rom_body(
         "save_target": rom.save_target,
         "save_target_layout": rom.save_target_layout,
     }
+
+
+class Restored(NamedTuple):
+    """The save archive a launch restores, and what the session records of it."""
+
+    archive_path: str | None
+    save_id: int | None
+    save_hash: str | None
+    without_state: bool
+
+
+def resumes_on_launch(
+    container: ResolvedContainer,
+    wants_resume: bool,
+    resume_import: ResumeImport,
+    archive_path: str | None,
+) -> bool:
+    """Whether the launch should resume, given what actually reached the container.
+
+    An import that lost the state, or an archive-resume broker with no archive,
+    leaves nothing of the player's to resume from.
+    """
+    return (
+        wants_resume
+        and resume_import != "lost"
+        and not (container.resumes_from_archive and archive_path is None)
+    )
+
+
+async def launch_with_fallback(
+    container: ResolvedContainer,
+    user_id: int,
+    rom: Rom,
+    restored: Restored,
+    native_fallback: bool,
+    launch: Callable[[str | None], Any],
+) -> tuple[Any, Restored]:
+    """Launch with `restored`; a refused default save boots the newest native archive.
+
+    Args:
+        native_fallback: `restored` holds only a default save, so a refusal of
+            it is retried with the newest native archive instead of raised.
+        launch: starts the game with the given archive path.
+    """
+    try:
+        return await asyncio.to_thread(launch, restored.archive_path), restored
+    except broker.ImportRefusedError as exc:
+        if not native_fallback:
+            raise
+        # The broker checks an import at launch, after the upload took it.
+        log.warning("default save refused, booting the newest archive: %s", exc)
+    newest = await asyncio.to_thread(
+        saves.restorable_for, user_id, rom.id, container, None
+    )
+    archive_path = await saves.hydrate_saves_to_webstation(rom.id, container, newest)
+    save_id, save_hash = saves.restored_ref(newest, archive_path)
+    fallback = Restored(archive_path, save_id, save_hash, False)
+    return await asyncio.to_thread(launch, archive_path), fallback
+
+
+async def state_resumed(
+    container: ResolvedContainer,
+    resume_state: State,
+    resume_import: ResumeImport,
+    resumed_on_launch: bool,
+    state_core: states.StateCore | None,
+) -> bool:
+    """Whether the picked state is back in the game, pushing it when nothing carried it."""
+    if resume_import != "none":
+        # The launch's archive carried the state, or there is no other
+        # delivery for one that never made it in.
+        return resume_import == "imported"
+    if container.resumes_from_archive:
+        # The pick is the newest capture, which the save archive carries.
+        return resumed_on_launch
+    return await states.push_resume_state(container, resume_state, state_core)
 
 
 async def run_launch(
@@ -107,15 +184,11 @@ async def run_launch(
     phase_watch = asyncio.create_task(
         _watch_launch_phase(container, session_key, session, platform)
     )
-    # Nothing of this player's to resume from: a pick that failed to ride its
-    # import archive, or an exit-state broker with no archive uploaded.
-    resume_on_activate = (
-        (resume_pushed or resume_after_launch)
-        and resume_import != "lost"
-        and not (container.resumes_from_archive and archive_path is None)
+    restored = Restored(
+        archive_path, restored_save_id, restored_save_hash, restored_without_state
     )
 
-    def activate() -> Any:
+    def activate(archive: str | None) -> Any:
         return webstation.activate(
             container,
             session_id=str(session["broker_session_id"]),
@@ -123,8 +196,17 @@ async def run_launch(
             emulator=container.emulator,
             rom=rom_body(rom, rom_name, platform, rom_path, rom_language),
             gui_language=gui_language,
-            archive_path=archive_path,
-            resume_slot=resume_slot if resume_on_activate else None,
+            archive_path=archive,
+            resume_slot=(
+                resume_slot
+                if resumes_on_launch(
+                    container,
+                    resume_pushed or resume_after_launch,
+                    resume_import,
+                    archive,
+                )
+                else None
+            ),
             memory_card_synced=memory_card_synced,
             multiplayer=multiplayer,
         )
@@ -132,27 +214,9 @@ async def run_launch(
     try:
         # Wrapped in asyncio.to_thread because urllib is synchronous.
         if container.is_webstation:
-            try:
-                launch_result = await asyncio.to_thread(activate)
-            except broker.ImportRefusedError as exc:
-                if not native_fallback:
-                    raise
-                # The broker checks an import at activate, after the upload took it.
-                log.warning("default save refused, booting the newest archive: %s", exc)
-                restored = await asyncio.to_thread(
-                    saves.restorable_for, user.id, rom.id, container, None
-                )
-                archive_path = await saves.hydrate_saves_to_webstation(
-                    rom.id, container, restored
-                )
-                restored_save_id, restored_save_hash = saves.restored_ref(
-                    restored, archive_path
-                )
-                restored_without_state = False
-                resume_on_activate = resume_on_activate and not (
-                    container.resumes_from_archive and archive_path is None
-                )
-                launch_result = await asyncio.to_thread(activate)
+            launch_result, restored = await launch_with_fallback(
+                container, user.id, rom, restored, native_fallback, activate
+            )
         else:
             launch_result = await asyncio.to_thread(
                 commands.launch,
@@ -207,9 +271,9 @@ async def run_launch(
         host=host,
         core=container.core,
         core_tier=core_tier,
-        restored_save_id=restored_save_id,
-        restored_save_hash=restored_save_hash,
-        restored_without_state=restored_without_state,
+        restored_save_id=restored.save_id,
+        restored_save_hash=restored.save_hash,
+        restored_without_state=restored.without_state,
     )
     await lifecycle.publish_session_activity(session_key, session)
 
@@ -217,17 +281,13 @@ async def run_launch(
     # the game running, and holds off further until the state file is there, so
     # this push lands ahead of it even though it runs after activate.
     if resume_after_launch and resume_state is not None:
-        if resume_import != "none":
-            # The activate's archive carried the state, or there is no other
-            # delivery for one that never made it in.
-            resume_pushed = resume_import == "imported"
-        elif container.resumes_from_archive:
-            # The pick is the newest capture, which the save archive carries.
-            resume_pushed = resume_on_activate
-        else:
-            resume_pushed = await states.push_resume_state(
-                container, resume_state, state_core
-            )
+        resume_pushed = await state_resumed(
+            container,
+            resume_state,
+            resume_import,
+            resumes_on_launch(container, True, resume_import, restored.archive_path),
+            state_core,
+        )
 
     await push_to_user(
         session.get("user_id"),
