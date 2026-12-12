@@ -344,9 +344,11 @@ def core_library_name(container: ResolvedContainer, core: str) -> str | None:
     return cached[1].library_names.get(core) if cached is not None else None
 
 
-def firmware_payload(
-    platform_id: int, library_path: str
-) -> list[dict[str, Any]] | None:
+FirmwarePayload = list[dict[str, Any]]
+"""The firmware entries the broker's activate takes, from `firmware_payload`."""
+
+
+def firmware_payload(platform_id: int, library_path: str) -> FirmwarePayload | None:
     """The platform's present firmware, as the broker's activate takes it.
 
     None when the lookup fails: the firmware is optional, the launch is not.
@@ -431,7 +433,7 @@ def activate(
     resume_slot: int | None = None,
     memory_card_synced: bool = False,
     multiplayer: bool = False,
-    firmware: list[dict[str, Any]] | None = None,
+    firmware: FirmwarePayload | None = None,
 ) -> dict[str, Any]:
     """POST /activate. Raises HTTPException the same way commands.launch does.
 

@@ -99,7 +99,7 @@ async def run_launch(
         and not (container.resumes_from_archive and archive_path is None)
     )
 
-    def activate(firmware: list[dict[str, Any]] | None) -> Any:
+    def activate(firmware: webstation.FirmwarePayload | None) -> Any:
         return webstation.activate(
             container,
             session_id=str(session["broker_session_id"]),

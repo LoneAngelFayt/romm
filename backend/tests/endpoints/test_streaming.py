@@ -13618,7 +13618,7 @@ def _dc_flycast() -> ResolvedContainer:
     return _resolved(_webstation(platforms={"dc": "flycast"}))
 
 
-def _activate_flycast(firmware: list[dict[str, Any]] | None) -> dict[str, Any]:
+def _activate_flycast(firmware: webstation.FirmwarePayload | None) -> dict[str, Any]:
     return webstation.activate(
         _dc_flycast(),
         session_id="s",
