@@ -385,7 +385,8 @@ _FIRMWARE_BUCKETS = ("placed", "unchanged", "kept", "skipped", "failed")
 def _log_firmware_report(
     container: ResolvedContainer, emulator: str, report: object
 ) -> None:
-    """Log the broker's firmware report: counts always, failures as a warning."""
+    """Log the counts in the broker's firmware report, and warn about any file
+    it could not place."""
     if not isinstance(report, dict) or not all(
         isinstance(report.get(key), list) for key in _FIRMWARE_BUCKETS
     ):
@@ -396,7 +397,7 @@ def _log_firmware_report(
         )
         return
     counts = {key: len(report[key]) for key in _FIRMWARE_BUCKETS}
-    # Nothing to place: an info line on every launch would be noise.
+    # An empty report on every launch would be noise at info level.
     level = logging.INFO if any(counts.values()) else logging.DEBUG
     log.log(level, "broker firmware on %s for %s, %s", container.key, emulator, counts)
     failed = report["failed"]
@@ -510,7 +511,7 @@ def activate(
         {k: v for k, v in resp.items() if k != "firmware"},
     )
     if report is not None:
-        # None is an older or sync-disabled broker, which sends no report.
+        # An older broker, or one with firmware sync off, sends no report.
         _log_firmware_report(container, emulator, report)
     if not isinstance(resp.get("core_tier"), str):
         resp.pop("core_tier", None)

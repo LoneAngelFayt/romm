@@ -13720,9 +13720,9 @@ def test_a_report_that_is_not_five_lists_is_warned_about(caplog, report):
 
 
 def test_failed_names_in_the_warning_are_quoted_and_cut_short(caplog):
-    """A broker name is shown quoted and at most 128 characters long, and a
-    value that is not a name only by its type, so nothing the broker sends can
-    forge or flood the log line."""
+    """A broker name is shown quoted and at most 128 characters long, and any
+    value that is not a string is shown by its type name, so nothing the broker
+    sends can forge or flood the log line."""
     long_name = "x" * 500
     warnings = _activate_with_report(
         caplog,
