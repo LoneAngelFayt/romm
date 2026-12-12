@@ -215,7 +215,7 @@ async def collect_exit_saves(
                 "token": mark.token,
                 "container_key": container.key,
                 "platform": container.platform,
-                # The game's own id, never the room's: after a swap the room
+                # The game's own ID, never the room's. After a swap the room
                 # holds several games' archives and each files under its rom.
                 "broker_session": session_game_id(session),
                 "settled": settled,

@@ -3,7 +3,7 @@
 /* tslint:disable */
 /* eslint-disable */
 /**
- * One game of the chosen collection, as the in-session picker lists it.
+ * One game of the chosen collection, as listed in the in-session picker.
  */
 export type SwapCandidateSchema = {
     rom_id: number;

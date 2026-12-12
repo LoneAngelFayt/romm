@@ -355,7 +355,7 @@ def _game_body(
     """The game half of a launch body, shared by activate and swap-in.
 
     Returns:
-        The body and the core it asks for, None when it asks for none.
+        The body, and the core it asks for or None when it asks for none.
     """
     body: dict[str, Any] = {"emulator": emulator}
     # The core belongs to the platform's emulator; the desktop boots none.
@@ -490,7 +490,7 @@ def swap_in(
 ) -> dict[str, Any]:
     """POST /swap-in: launch the next game into the room a swap-out left waiting.
 
-    Raises HTTPException as activate does; a broker 409 arrives as a 502 naming it.
+    Raises HTTPException as activate does. A broker 409 arrives as a 502 that names it.
     """
     body, core = _game_body(
         container,

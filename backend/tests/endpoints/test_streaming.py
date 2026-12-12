@@ -14771,8 +14771,8 @@ def test_swap_game_refuses_a_non_host(
 def test_swap_game_refuses_an_admin_driving_someone_elses_room(
     client, access_token, editor_access_token, editor_user
 ):
-    """An admin may control another player's session, but the party is the
-    host's: only they change its game."""
+    """An admin may control another player's session, but only the host can
+    change its game."""
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     _collection_of(editor_user, game_a, game_b)
@@ -14806,8 +14806,8 @@ def test_swap_game_refuses_a_rom_another_container_serves(
 def test_swap_game_keeps_the_session_when_the_swap_out_fails(
     client, access_token, admin_user
 ):
-    """A state that did not save leaves A running: the row is untouched and
-    the broker's error reaches the host."""
+    """A state that did not save leaves A running, the session unchanged, and
+    the broker's error returned to the host."""
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     collection = _collection_of(admin_user, game_a, game_b)
@@ -14848,8 +14848,8 @@ def _card_hydrate() -> Iterator[None]:
 def test_swap_game_stops_when_the_memory_card_could_not_be_saved(
     client, access_token, admin_user
 ):
-    """Swap-in would lay an older stored card over the unfiled one, so the swap
-    stops and the row keeps the card id for an exit to retry."""
+    """Swap-in would put an older stored card over the unfiled one, so the swap
+    stops and the session keeps the card ID for an exit to retry."""
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     collection = _collection_of(admin_user, game_a, game_b)
@@ -14959,7 +14959,7 @@ def test_swap_game_retry_after_a_failed_launch_skips_the_swap_out(
 def test_swap_game_reports_an_unexpected_launch_error_as_failed(
     client, access_token, admin_user
 ):
-    """Not every failure is an HTTPException; the host's tabs still hear it."""
+    """A failure that is not an HTTPException still reaches the host's tabs."""
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     collection = _collection_of(admin_user, game_a, game_b)
@@ -15113,8 +15113,8 @@ def test_swap_candidates_hide_another_users_private_collection(
 def test_swap_candidates_reflect_a_game_added_after_the_first_call(
     client, access_token, admin_user
 ):
-    """Only the collection id is remembered, so an editor's add mid-session
-    shows up on the next fetch."""
+    """Only the collection ID is stored, so a game added during the session
+    appears on the next fetch."""
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     collection = _collection_of(admin_user, game_a)

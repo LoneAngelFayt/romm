@@ -11,7 +11,7 @@ from handler.streaming.notices import push_to_user
 from handler.streaming.session_store import StreamingSession, nx_gate
 from models.rom import Rom
 
-# Why the picker greys a game out. Machine-readable, so the frontend words them.
+# Why the picker greys a game out. These are codes; the frontend writes the text.
 SwapRefusal = Literal["current_game", "not_on_this_station", "emulator_cannot_swap"]
 
 # The TTL covers a save, the pulls and two launches (a refused default save
@@ -49,9 +49,9 @@ def candidate_refusal(
     """Why the host cannot swap to this rom now, or None when they can.
 
     Args:
-        on_station: this container serves the rom's platform.
-        can_swap: the running game can be swapped out, or the room is already
-            between two games.
+        on_station: True when this container serves the rom's platform.
+        can_swap: True when the broker reports `supports_game_swap` for the
+            running game, or when the room is already between two games.
     """
     if rom.id == session.get("rom_id"):
         return "current_game"
@@ -71,7 +71,7 @@ async def push_phase(
     rom_name: str | None,
     detail: str | None = None,
 ) -> None:
-    """Tell the host's tabs where a swap is, best-effort like every push."""
+    """Tell the host's tabs how far a swap has got; like every push, it can be lost."""
     await push_to_user(
         session.get("user_id"),
         "streaming:swap-phase",

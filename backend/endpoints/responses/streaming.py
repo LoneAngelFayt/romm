@@ -231,33 +231,33 @@ class SwapDiscResponse(BaseModel):
 
 
 class SwapGameResponse(BaseModel):
-    """The room now runs the next game; the stream URL has not changed."""
+    """The room now runs the next game, at the same stream URL as before."""
 
     status: Literal["ok"]
-    # The new game's platform, which the session routes are keyed by from now on.
+    # The new game's platform. The session routes use it from now on.
     platform: str
     container: str
     rom_id: int
     rom_name: str
-    # Whether the picked state was put back; None when none was picked.
+    # True when the chosen state was restored. None when no state was chosen.
     resume: bool | None = None
 
 
 class SwapCandidateSchema(BaseModel):
-    """One game of the chosen collection, as the in-session picker lists it."""
+    """One game of the chosen collection, as listed in the in-session picker."""
 
     rom_id: int
     name: str
     platform: str
     path_cover_small: str | None = None
     swappable: bool
-    # Why it is greyed out: `current_game`, `not_on_this_station` or
-    # `emulator_cannot_swap`. None when swappable.
+    # Why the game cannot be picked: `current_game`, `not_on_this_station` or
+    # `emulator_cannot_swap`. None when the game is swappable.
     reason: str | None = None
 
 
 class SwapCandidatesResponse(BaseModel):
-    """The chosen collection read live, so a game added mid-session shows up."""
+    """The games of the chosen collection, read fresh on every request."""
 
     collection_id: int
     collection_name: str
@@ -269,7 +269,7 @@ SwapPhase = Literal["saving", "launching", "ready", "failed"]
 
 
 class SwapPhasePayload(BaseModel):
-    """`streaming:swap-phase`: how far a game swap has got, for the host's tabs."""
+    """The `streaming:swap-phase` event: how far a game swap has got."""
 
     platform: str
     container: str

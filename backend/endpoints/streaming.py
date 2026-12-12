@@ -197,9 +197,9 @@ class SwapDiscRequest(BaseModel):
 
 class SwapGameRequest(BaseModel):
     rom_id: Annotated[int, Field(ge=1)]
-    # Optional state of the next game to resume from, validated as a claim's.
+    # An optional state of the next game to resume from, checked as on a claim.
     state_id: Annotated[int, Field(ge=1)] | None = None
-    # The slot the outgoing game's state is saved into; 0 is the broker's own.
+    # The slot the outgoing game's state is saved into. 0 lets the broker choose.
     slot: Annotated[int, Field(ge=0, le=MAX_SLOT)] = 0
 
 
@@ -902,12 +902,12 @@ async def _hydrate_saves(
 
 
 class _ResumePlan(NamedTuple):
-    """How a launch puts the picked state back, worked out on the won container."""
+    """How a launch restores the chosen state on the container it claimed."""
 
     resume_slot: int | None
-    # The archive the container resumes from would not carry the pick.
+    # True when the archive the container resumes from lacks the chosen state.
     state_off_archive: bool
-    # The pick rides the import archive rather than a state push.
+    # True when the chosen state goes in the import archive, not a state push.
     via_import: bool
 
 
@@ -924,7 +924,8 @@ async def _plan_resume(
 ) -> _ResumePlan:
     """Decide how the picked state and save reach this container, for a claim or a swap.
 
-    Raises 400 when the container cannot take the pick, and 503 when it can't be asked.
+    Raises 400 when the container cannot take the chosen state, and 503 when
+    the broker cannot be asked about imports.
     """
     # An archive-resume container's newest archive carries only the newest capture,
     # so any other state and save pairing needs the state imported.
@@ -954,8 +955,8 @@ async def _plan_resume(
     # import-spec is what decides, and one answer covers both picks.
     spec = None
     if resume_foreign or state_off_archive or save_foreign:
-        # Raises the 503 when it can't be asked: none of these launches as
-        # picked without the answer.
+        # Raises 503 when the broker cannot be asked, since none of these
+        # launches can restore the chosen state without its answer.
         spec = await asyncio.to_thread(
             webstation.require_import_spec,
             container,
@@ -1830,7 +1831,7 @@ def _swap_collection(request: Request, collection_id: int) -> Collection:
 
 
 def _room_can_swap(container: ResolvedContainer, session: StreamingSession) -> bool:
-    """Whether the room's game can be swapped out now, in the broker's own word."""
+    """Whether the broker reports that the room's game can be swapped out now."""
     if session.get("swapping"):
         # Between two games there is nothing to swap out.
         return True
@@ -1847,8 +1848,11 @@ def _room_can_swap(container: ResolvedContainer, session: StreamingSession) -> b
         status.HTTP_400_BAD_REQUEST: {
             "description": "This container cannot swap games in a session."
         },
+        status.HTTP_403_FORBIDDEN: {
+            "description": "The caller is not the session's host."
+        },
         status.HTTP_404_NOT_FOUND: {
-            "description": "The container or the collection was not found."
+            "description": "No container with the given key serves this platform, or the collection does not exist or is not visible to the caller."
         },
     },
 )
@@ -1940,7 +1944,7 @@ async def _swap_out_and_collect(
     # route-errors: raises 400, 409, 502, 503
     report = await asyncio.to_thread(webstation.swap_out, container, slot)
 
-    # The broker's word on which game it stopped wins over the row's.
+    # Trust the broker's report of which game it stopped over the stored session.
     outgoing: StreamingSession = {**session}
     reported_game = report.get("game_id")
     if isinstance(reported_game, str) and reported_game:
@@ -1960,8 +1964,8 @@ async def _swap_out_and_collect(
     )
     await lifecycle.start_exit_save_pull(container, outgoing, settled=True)
 
-    # Nothing of the old game is left to file, so an exit from here must not
-    # credit or pull it a second time.
+    # Everything from the old game is filed, so an exit from here must not
+    # count its playtime or pull its saves a second time.
     between: StreamingSession = {
         "swapping": True,
         "rom_id": None,
@@ -2016,7 +2020,7 @@ async def _settle_outgoing_card(
 async def _settle_card_between_games(
     container: ResolvedContainer, session_key: str, session: StreamingSession
 ) -> StreamingSession:
-    """Retry a card evacuation a failed swap left pending before swapping in.
+    """Before swapping in, retry a card evacuation that a failed swap left pending.
 
     Raises:
         HTTPException: 502 when the card still could not be filed.
@@ -2163,7 +2167,7 @@ async def _swap_in(
 
 
 def _swap_failure_detail(exc: Exception) -> str:
-    """What a failed swap phase tells the host's tabs."""
+    """The message a failed swap phase sends to the host's tabs."""
     if isinstance(exc, HTTPException):
         return str(exc.detail)
     return "The game swap failed"
@@ -2181,8 +2185,11 @@ def _swap_failure_detail(exc: Exception) -> str:
                 " station or is already running, or the broker refused the swap."
             )
         },
+        status.HTTP_403_FORBIDDEN: {
+            "description": "The caller is not the session's host."
+        },
         status.HTTP_404_NOT_FOUND: {
-            "description": "The container, the game, its state or the collection was not found, or the session ended during the swap."
+            "description": "The container, the game, its state or the collection does not exist or is not visible to the caller, or the session ended during the swap."
         },
         status.HTTP_409_CONFLICT: {
             "description": (
@@ -2192,11 +2199,15 @@ def _swap_failure_detail(exc: Exception) -> str:
         },
         status.HTTP_502_BAD_GATEWAY: {
             "description": (
-                "The broker failed the swap, or the memory card could not be saved."
+                "The broker failed the swap or could not save the state, or the"
+                " memory card could not be saved."
             )
         },
         status.HTTP_503_SERVICE_UNAVAILABLE: {
-            "description": "The broker cannot build the import the resume needs."
+            "description": (
+                "The broker could not be reached, or could not say whether it can"
+                " import the chosen state."
+            )
         },
     },
 )
@@ -2212,12 +2223,6 @@ async def swap_game(
     If saving the running game fails, it keeps running and the session is
     unchanged. A failed launch leaves the room between games, so the host can
     pick another game or exit. Progress goes out as `streaming:swap-phase`.
-
-    Args:
-        req: the next game, an optional state of it to resume, and the slot
-            the outgoing game's state is saved into.
-        container_key: the claimed container, as on save-and-exit.
-        claimed_at: the claim's stamp, as on save-and-exit.
     """
     container, session_key, session = await _host_claim(
         platform, request, container_key, claimed_at
