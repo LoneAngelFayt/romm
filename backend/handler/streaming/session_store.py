@@ -135,6 +135,37 @@ def _claim_gate_redis_key(platform: str, user_id: int) -> str:
 
 
 @asynccontextmanager
+async def nx_gate(key: str, ttl_seconds: int) -> AsyncIterator[bool]:
+    """Hold a Redis gate key; yields False when someone else already holds it."""
+    token = secrets.token_hex(8)
+    entered = bool(await async_cache.set(key, token, nx=True, ex=ttl_seconds))
+    try:
+        yield entered
+    finally:
+        if entered:
+            await delete_if_holds(key, token)
+
+
+async def delete_if_holds(key: str, token: str) -> None:
+    """Delete `key` only while it still holds `token`, never a later holder's."""
+    async with async_cache.pipeline() as pipe:
+        await pipe.watch(key)
+        current = await pipe.get(key)
+        if isinstance(current, bytes):
+            current = current.decode()
+        if current != token:
+            await pipe.unwatch()
+            return
+        pipe.multi()
+        await pipe.delete(key)
+        try:
+            await pipe.execute()
+        except WatchError:
+            # Only a later holder or the TTL moves the key, and neither is ours.
+            pass
+
+
+@asynccontextmanager
 async def claim_gate(platform: str, user_id: int) -> AsyncIterator[bool]:
     """Hold one player's claim on one platform against a concurrent one.
 
@@ -142,12 +173,8 @@ async def claim_gate(platform: str, user_id: int) -> AsyncIterator[bool]:
     gate, in which case the caller must not reserve anything.
     """
     key = _claim_gate_redis_key(platform, user_id)
-    entered = bool(await async_cache.set(key, "1", nx=True, ex=_CLAIM_GATE_TTL_SECONDS))
-    try:
+    async with nx_gate(key, _CLAIM_GATE_TTL_SECONDS) as entered:
         yield entered
-    finally:
-        if entered:
-            await async_cache.delete(key)
 
 
 async def get_session(session_key: str) -> StreamingSession | None:

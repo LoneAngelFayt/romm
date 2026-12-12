@@ -8,22 +8,16 @@ does after an exit, then the broker launches the next game into the same room
 the per-room swap lock, the picker's candidate reasons and the phase push.
 """
 
-import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from redis.exceptions import WatchError
-
 from config import STREAMING_LAUNCH_TIMEOUT, STREAMING_SAVE_TIMEOUT
-from endpoints.responses.streaming import SwapPhasePayload
-from handler.redis_handler import async_cache
+from endpoints.responses.streaming import SwapPhase, SwapPhasePayload
 from handler.streaming.config import ResolvedContainer, containers_for_platform
 from handler.streaming.notices import push_to_user
-from handler.streaming.session_store import StreamingSession
+from handler.streaming.session_store import StreamingSession, nx_gate
 from models.rom import Rom
-
-SwapPhase = Literal["saving", "launching", "ready", "failed"]
 
 # Why the picker greys a game out. Machine-readable, so the frontend words them.
 SwapRefusal = Literal["current_game", "not_on_this_station", "emulator_cannot_swap"]
@@ -37,56 +31,23 @@ _SWAP_LOCK_TTL_SECONDS = STREAMING_SAVE_TIMEOUT + 2 * STREAMING_LAUNCH_TIMEOUT +
 
 @asynccontextmanager
 async def swap_lock(session_key: str) -> AsyncIterator[bool]:
-    """Hold the room's swap lock against a second swap.
-
-    Yields False when another swap of this room is already running, in which
-    case the caller must not touch the broker.
-    """
-    key = f"{_SWAP_LOCK_KEY_PREFIX}{session_key}"
-    token = secrets.token_hex(8)
-    entered = bool(
-        await async_cache.set(key, token, nx=True, ex=_SWAP_LOCK_TTL_SECONDS)
-    )
-    try:
+    """Hold the room's swap lock; yields False when another swap of it runs."""
+    async with nx_gate(
+        f"{_SWAP_LOCK_KEY_PREFIX}{session_key}", _SWAP_LOCK_TTL_SECONDS
+    ) as entered:
         yield entered
-    finally:
-        if entered:
-            await _release(key, token)
-
-
-async def _release(key: str, token: str) -> None:
-    """Drop the lock while it is still ours, never a later swap's."""
-    async with async_cache.pipeline() as pipe:
-        await pipe.watch(key)
-        current = await pipe.get(key)
-        if isinstance(current, bytes):
-            current = current.decode()
-        if current != token:
-            await pipe.unwatch()
-            return
-        pipe.multi()
-        await pipe.delete(key)
-        try:
-            await pipe.execute()
-        except WatchError:
-            pass
 
 
 def entry_on_station(
-    rom: Rom, container: ResolvedContainer
+    platform: str, container: ResolvedContainer
 ) -> ResolvedContainer | None:
-    """The config entry this container serves the rom's platform with, if any.
+    """The config entry this container serves the platform with, if any.
 
-    A room lives in one container, so only a game this container serves can be
-    swapped in (design D4). The entry, not the running game's, carries the
-    emulator and card settings the next game launches with.
+    The entry, not the running game's, carries the emulator and card settings
+    the next game launches with.
     """
     return next(
-        (
-            c
-            for c in containers_for_platform(rom.platform_slug)
-            if c.key == container.key
-        ),
+        (c for c in containers_for_platform(platform) if c.key == container.key),
         None,
     )
 
@@ -94,19 +55,20 @@ def entry_on_station(
 def candidate_refusal(
     rom: Rom,
     session: StreamingSession,
-    container: ResolvedContainer,
     *,
+    on_station: bool,
     can_swap: bool,
 ) -> SwapRefusal | None:
     """Why the host cannot swap to this rom now, or None when they can.
 
     Args:
-        can_swap: the running game can be swapped out (the broker's
-            `supports_game_swap`), or the room is already between two games.
+        on_station: this container serves the rom's platform.
+        can_swap: the running game can be swapped out, or the room is already
+            between two games.
     """
     if rom.id == session.get("rom_id"):
         return "current_game"
-    if entry_on_station(rom, container) is None:
+    if not on_station:
         return "not_on_this_station"
     if not can_swap:
         return "emulator_cannot_swap"

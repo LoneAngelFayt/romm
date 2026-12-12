@@ -14809,8 +14809,9 @@ def test_swap_game_keeps_the_session_when_the_swap_out_fails(
         _claim_webstation_ok(client, access_token, game_a.id)
         _candidates(client, access_token, "ps2", collection.id)
         before = _session_raw(station)
-        failure = webstation.SwapOutError(
-            502, "the state did not save; the current game keeps running"
+        failure = HTTPException(
+            status_code=502,
+            detail="the state did not save; the current game keeps running",
         )
         with _swap_broker(out_error=failure) as fake:
             r = _swap(client, access_token, "ps2", game_b.id)

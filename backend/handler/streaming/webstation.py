@@ -507,16 +507,6 @@ def swap_in(
     return _post_launch(container, "/swap-in", body, core)
 
 
-class SwapOutError(Exception):
-    """The broker refused or failed a swap-out; the game it was asked to stop
-    is still running (or the room was not in a state to swap)."""
-
-    def __init__(self, status_code: int, detail: str) -> None:
-        super().__init__(detail)
-        self.status_code = status_code
-        self.detail = detail
-
-
 def swap_out(container: ResolvedContainer, slot: int) -> dict[str, Any]:
     """POST /swap-out: save and stop the room's game, keeping the room open.
 
@@ -525,9 +515,9 @@ def swap_out(container: ResolvedContainer, slot: int) -> dict[str, Any]:
         `state_slot` its state was saved into.
 
     Raises:
-        SwapOutError: with the broker's own status (400 cannot swap, 409 busy
+        HTTPException: with the broker's own status (400 cannot swap, 409 busy
             or nothing to swap, 502 the state did not save) or 503 when the
-            broker could not be reached.
+            broker could not be reached; the game keeps running.
     """
     path = container.protocol.session_route(f"/swap-out?slot={slot}")
     try:
@@ -539,13 +529,15 @@ def swap_out(container: ResolvedContainer, slot: int) -> dict[str, Any]:
         except ValueError:
             parsed = None
         detail = parsed.get("detail") if isinstance(parsed, dict) else None
-        raise SwapOutError(
-            exc.code if exc.code in (400, 409, 502) else 502,
-            str(detail) if isinstance(detail, str) else "The broker refused the swap",
+        raise HTTPException(
+            status_code=exc.code if exc.code in (400, 409, 502) else 502,
+            detail=detail if isinstance(detail, str) else "The broker refused the swap",
         ) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         log.error("broker swap-out failed on %s: %s", container.key, exc)
-        raise SwapOutError(503, "Could not reach the webstation broker") from exc
+        raise HTTPException(
+            status_code=503, detail="Could not reach the webstation broker"
+        ) from exc
     return resp if isinstance(resp, dict) else {}
 
 
@@ -569,14 +561,8 @@ def launch_phase(container: ResolvedContainer) -> str | None:
     covers every other answer: no session, a launch already past extraction,
     or a broker that did not reply.
     """
-    body = broker.request_safe(
-        container,
-        container.protocol.session_route("/status"),
-        "status",
-        method="GET",
-        timeout=ACK_TIMEOUT,
-    )
-    if not isinstance(body, dict):
+    body = session_status(container)
+    if body is None:
         return None
     phase = body.get("extraction_phase")
     return phase if isinstance(phase, str) else None

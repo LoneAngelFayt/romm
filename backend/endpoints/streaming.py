@@ -1089,7 +1089,7 @@ async def claim_session(
     # the flag there would advertise a session every Join would 409 on.
     multiplayer = req.multiplayer and reference.protocol.supports_join
 
-    rom_name = rom.name or rom.fs_name_no_ext
+    rom_name = _rom_label(rom)
     # A launcher whose games ship several languages in one folder (ScummVM
     # detects one target per language) picks the variant that boots from these.
     # RomM rarely knows a game's own language, and a multilingual folder is
@@ -1128,7 +1128,7 @@ async def claim_session(
     session_key = container.key
     undo = _ClaimUndo(session_key, session)
     try:
-        plan = await _plan_resume(
+        resume_slot, state_off_archive, resume_via_import = await _plan_resume(
             request.user.id,
             rom,
             container,
@@ -1138,9 +1138,6 @@ async def claim_session(
             picked_save=picked_save,
             save_foreign=save_foreign,
         )
-        resume_slot = plan.resume_slot
-        state_off_archive = plan.state_off_archive
-        resume_via_import = plan.via_import
 
         # The emulator containers mount the RomM library at the same path the
         # backend uses (LIBRARY_BASE_PATH, /romm/library by default), so the
@@ -1880,11 +1877,18 @@ async def swap_candidates(
     container, session_key, session = await _host_claim(
         platform, request, container_key, claimed_at
     )
-    collection = await asyncio.to_thread(_swap_collection, request, collection_id)
+    collection, can_swap = await asyncio.gather(
+        asyncio.to_thread(_swap_collection, request, collection_id),
+        asyncio.to_thread(_room_can_swap, container, session),
+    )
     roms = await asyncio.to_thread(
         db_rom_handler.get_roms_simple_by_ids, list(collection.rom_ids)
     )
-    can_swap = await asyncio.to_thread(_room_can_swap, container, session)
+    # One config lookup per platform, not per game.
+    on_station = {
+        slug: game_swap.entry_on_station(slug, container) is not None
+        for slug in {rom.platform_slug for rom in roms}
+    }
 
     try:
         await mutate_session(
@@ -1896,7 +1900,7 @@ async def swap_candidates(
         log.warning("could not remember the swap collection on %s", session_key)
 
     candidates = [
-        _swap_candidate(rom, session, container, can_swap)
+        _swap_candidate(rom, session, on_station[rom.platform_slug], can_swap)
         for rom in sorted(roms, key=lambda r: (_rom_label(r).casefold(), r.id))
         if access.rom_is_visible(request, rom)
     ]
@@ -1912,9 +1916,11 @@ def _rom_label(rom: Rom) -> str:
 
 
 def _swap_candidate(
-    rom: Rom, session: StreamingSession, container: ResolvedContainer, can_swap: bool
+    rom: Rom, session: StreamingSession, on_station: bool, can_swap: bool
 ) -> SwapCandidateSchema:
-    reason = game_swap.candidate_refusal(rom, session, container, can_swap=can_swap)
+    reason = game_swap.candidate_refusal(
+        rom, session, on_station=on_station, can_swap=can_swap
+    )
     return SwapCandidateSchema(
         rom_id=rom.id,
         name=_rom_label(rom),
@@ -1946,12 +1952,8 @@ async def _swap_out_and_collect(
             card could not be filed, with the room left between games and
             `memory_card_id` kept on the row so an exit retries it.
     """
-    try:
-        # route-errors: raises 400, 409, 502, 503
-        report = await asyncio.to_thread(webstation.swap_out, container, slot)
-    except webstation.SwapOutError as exc:
-        # route-errors: raises 400, 409, 502, 503
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    # route-errors: raises 400, 409, 502, 503
+    report = await asyncio.to_thread(webstation.swap_out, container, slot)
 
     # The broker's word on which game it stopped wins over the row's.
     outgoing: StreamingSession = {**session}
@@ -1961,22 +1963,16 @@ async def _swap_out_and_collect(
 
     card_safe = await _settle_outgoing_card(container, outgoing)
     await lifecycle.record_play_session(outgoing)
-    rom_id = outgoing.get("rom_id")
-    user_id = outgoing.get("user_id")
     state_slot = report.get("state_slot")
-    if (
-        report.get("state_saved")
-        and isinstance(rom_id, int)
-        and isinstance(user_id, int)
-        and isinstance(state_slot, int)
-    ):
-        await states.pull_state_to_library(
-            user_id,
-            rom_id,
-            container,
-            state_slot,
-            disc_file_id=session_disc_id(outgoing),
-        )
+    await lifecycle.collect_exit_state(
+        container,
+        outgoing,
+        (
+            state_slot
+            if report.get("state_saved") and isinstance(state_slot, int)
+            else None
+        ),
+    )
     await lifecycle.start_exit_save_pull(container, outgoing, settled=True)
 
     # Nothing of the old game is left to file, so an exit from here must not
@@ -2019,7 +2015,7 @@ async def _settle_outgoing_card(
     """File the stopped game's memory card and blank the slot, as an exit does.
 
     The next game's hydrate wipes the slot and lays the user's stored card,
-    so a card that was not filed first would be lost (R2).
+    so a card that was not filed first would be lost.
 
     Returns:
         False only when this container syncs whole cards and the session's
@@ -2255,8 +2251,8 @@ async def swap_game(
     )
     if req.slot:
         _assert_valid_slot(platform, req.slot)
-    rom, _ = _streamable_rom(request, req.rom_id)
-    target = game_swap.entry_on_station(rom, container)
+    rom, entries = _streamable_rom(request, req.rom_id)
+    target = next((c for c in entries if c.key == container.key), None)
     if target is None:
         raise HTTPException(
             status_code=400, detail="That game is not served by this station"
@@ -2267,7 +2263,7 @@ async def swap_game(
     if not isinstance(collection_id, int):
         raise HTTPException(status_code=409, detail="Pick a collection first")
     collection = await asyncio.to_thread(_swap_collection, request, collection_id)
-    if rom.id not in set(collection.rom_ids):
+    if rom.id not in collection.rom_ids:
         raise HTTPException(
             status_code=409, detail="That game is no longer in the collection"
         )
@@ -2306,72 +2302,56 @@ async def swap_game(
         if rom.id == session.get("rom_id"):
             raise HTTPException(status_code=400, detail="That game is already running")
         claim_hold = asyncio.create_task(hold_session_claim(session_key, session))
+        # The game a failure is reported against: the old one until the launch.
+        phase_rom: Rom | None = None
+        phase_name = session.get("rom_name")
         try:
-            try:
-                if not session.get("swapping"):
-                    await game_swap.push_phase(
-                        session,
-                        session_key,
-                        platform,
-                        "saving",
-                        None,
-                        session.get("rom_name"),
-                    )
-                    session = await _swap_out_and_collect(
-                        container, session_key, session, req.slot
-                    )
-                else:
-                    session = await _settle_card_between_games(
-                        container, session_key, session
-                    )
-            except Exception as exc:
+            if not session.get("swapping"):
                 await game_swap.push_phase(
-                    session,
-                    session_key,
-                    platform,
-                    "failed",
-                    None,
-                    session.get("rom_name"),
-                    _failure_detail(exc),
+                    session, session_key, platform, "saving", None, phase_name
                 )
-                raise
+                session = await _swap_out_and_collect(
+                    container, session_key, session, req.slot
+                )
+            else:
+                session = await _settle_card_between_games(
+                    container, session_key, session
+                )
+            phase_rom, phase_name = rom, rom_name
             await game_swap.push_phase(
                 session, session_key, platform, "launching", rom, rom_name
             )
-            try:
-                swapped = await _swap_in(request, target, rom, resume_state, plan)
-                game_id = swapped.report.get("game_id")
-                core_tier = swapped.report.get("core_tier") if target.core else None
-                new_game: StreamingSession = {
-                    "swapping": False,
-                    "rom_id": rom.id,
-                    "rom_name": rom_name,
-                    "platform": rom.platform_slug,
-                    "disc_file_id": None,
-                    "disc_swaps": [],
-                    "game_started_at": datetime.now(timezone.utc).isoformat(),
-                    "memory_card_id": (
-                        swapped.card.id if swapped.card is not None else None
-                    ),
-                    "core": target.core,
-                    "core_tier": core_tier if isinstance(core_tier, str) else None,
-                    "game_id": (
-                        game_id if isinstance(game_id, str) and game_id else None
-                    ),
-                    **swapped.restored_fields,
-                }
-                stored = await _write_swap_row(session_key, session, new_game)
-            except Exception as exc:
-                await game_swap.push_phase(
-                    session,
-                    session_key,
-                    platform,
-                    "failed",
-                    rom,
-                    rom_name,
-                    _failure_detail(exc),
-                )
-                raise
+            swapped = await _swap_in(request, target, rom, resume_state, plan)
+            game_id = swapped.report.get("game_id")
+            core_tier = swapped.report.get("core_tier") if target.core else None
+            new_game: StreamingSession = {
+                "swapping": False,
+                "rom_id": rom.id,
+                "rom_name": rom_name,
+                "platform": rom.platform_slug,
+                "disc_file_id": None,
+                "disc_swaps": [],
+                "game_started_at": datetime.now(timezone.utc).isoformat(),
+                "memory_card_id": (
+                    swapped.card.id if swapped.card is not None else None
+                ),
+                "core": target.core,
+                "core_tier": core_tier if isinstance(core_tier, str) else None,
+                "game_id": game_id if isinstance(game_id, str) and game_id else None,
+                **swapped.restored_fields,
+            }
+            stored = await _write_swap_row(session_key, session, new_game)
+        except Exception as exc:
+            await game_swap.push_phase(
+                session,
+                session_key,
+                platform,
+                "failed",
+                phase_rom,
+                phase_name,
+                _failure_detail(exc),
+            )
+            raise
         finally:
             claim_hold.cancel()
 

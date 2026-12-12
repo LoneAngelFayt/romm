@@ -20,7 +20,6 @@ from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 from fastapi import HTTPException
-from redis.exceptions import WatchError
 
 from handler.asset_store import reserve_version_name
 from handler.auth.rom_visibility import UNRESTRICTED
@@ -31,7 +30,7 @@ from handler.redis_handler import async_cache
 from handler.scan_handler import scan_save
 from handler.streaming import archive, broker, states, webstation
 from handler.streaming.config import ResolvedContainer
-from handler.streaming.session_store import DiscSwap
+from handler.streaming.session_store import DiscSwap, delete_if_holds
 from handler.sync.retroarch.sync_handler import add_autosave_version, served_head
 from logger.logger import log
 from models.assets import Save, SaveLineage, State
@@ -73,22 +72,7 @@ async def mark_save_pull_pending(user_id: int, rom_id: int) -> SavePullMark:
 
 async def clear_save_pull_pending(mark: SavePullMark) -> None:
     """Drop the marker, while it is still the one `mark` set."""
-    key = _save_pull_redis_key(mark.user_id, mark.rom_id)
-    async with async_cache.pipeline() as pipe:
-        await pipe.watch(key)
-        current = await pipe.get(key)
-        if isinstance(current, bytes):
-            current = current.decode()
-        if current != mark.token:
-            await pipe.unwatch()
-            return
-        pipe.multi()
-        await pipe.delete(key)
-        try:
-            await pipe.execute()
-        except WatchError:
-            # Only a later mark or the TTL moves the key, and neither is ours.
-            pass
+    await delete_if_holds(_save_pull_redis_key(mark.user_id, mark.rom_id), mark.token)
 
 
 async def wait_for_save_pull(
