@@ -24,6 +24,7 @@ missing here is volume, mute and whole-card sync.
 import hashlib
 import http.client
 import json
+import logging
 import time
 import urllib.error
 from dataclasses import dataclass
@@ -392,15 +393,11 @@ def _log_firmware_report(
             emulator,
         )
         return
-    buckets: dict[str, list[Any]] = {key: report[key] for key in _FIRMWARE_BUCKETS}
-    counts = {key: len(value) for key, value in buckets.items()}
-    message = "broker firmware on %s for %s, %s"
-    if any(counts.values()):
-        log.info(message, container.key, emulator, counts)
-    else:
-        # Nothing to place: a line on every launch would be noise.
-        log.debug(message, container.key, emulator, counts)
-    failed = buckets["failed"]
+    counts = {key: len(report[key]) for key in _FIRMWARE_BUCKETS}
+    # Nothing to place: an info line on every launch would be noise.
+    level = logging.INFO if any(counts.values()) else logging.DEBUG
+    log.log(level, "broker firmware on %s for %s, %s", container.key, emulator, counts)
+    failed = report["failed"]
     if failed:
         shown = ", ".join(
             (

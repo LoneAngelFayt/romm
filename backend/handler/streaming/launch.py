@@ -68,7 +68,6 @@ async def run_launch(
     restored_save_id: int | None = None,
     restored_save_hash: str | None = None,
     restored_without_state: bool = False,
-    firmware: list[dict[str, Any]] | None = None,
 ) -> None:
     """Start the game, then tell the player's tabs where to find it.
 
@@ -84,8 +83,6 @@ async def run_launch(
         restored_save_id: the native save archive `archive_path` restores.
         restored_save_hash: that archive's content hash when it was restored.
         restored_without_state: the archive's states stayed off the container.
-        firmware: the platform's firmware for the broker to put in place, from
-            `webstation.firmware_payload`.
     """
     # Nothing beats for the player until the stream is up, so without this the
     # next claimant reads the record as abandoned and tears the container down
@@ -102,7 +99,7 @@ async def run_launch(
         and not (container.resumes_from_archive and archive_path is None)
     )
 
-    def activate() -> Any:
+    def activate(firmware: list[dict[str, Any]] | None) -> Any:
         return webstation.activate(
             container,
             session_id=str(session["broker_session_id"]),
@@ -129,8 +126,11 @@ async def run_launch(
     try:
         # Wrapped in asyncio.to_thread because urllib is synchronous.
         if container.is_webstation:
+            firmware = await asyncio.to_thread(
+                webstation.firmware_payload, rom.platform_id, container.library_path
+            )
             try:
-                launch_result = await asyncio.to_thread(activate)
+                launch_result = await asyncio.to_thread(activate, firmware)
             except broker.ImportRefusedError as exc:
                 if not native_fallback:
                     raise
@@ -149,7 +149,7 @@ async def run_launch(
                 resume_on_activate = resume_on_activate and not (
                     container.resumes_from_archive and archive_path is None
                 )
-                launch_result = await asyncio.to_thread(activate)
+                launch_result = await asyncio.to_thread(activate, firmware)
         else:
             launch_result = await asyncio.to_thread(
                 commands.launch,

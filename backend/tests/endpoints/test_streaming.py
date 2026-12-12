@@ -13580,7 +13580,6 @@ def test_a_failing_firmware_lookup_still_launches(
 ):
     """The firmware is optional, so a lookup that breaks on that one query
     leaves the list off and the game still starts."""
-    make_firmware(platform, "bios.bin")
     with patch(
         "handler.streaming.webstation.db_firmware_handler.list_firmware",
         side_effect=RuntimeError("db down"),
@@ -13600,47 +13599,34 @@ def test_a_failing_firmware_lookup_still_launches(
 
 
 def test_a_container_on_another_protocol_is_sent_no_firmware(
-    client, access_token, rom: Rom, platform: Platform
+    client, access_token, rom: Rom
 ):
     """Only the webstation broker places firmware, so no other container
     triggers the lookup."""
-    make_firmware(platform, "bios.bin")
-    run_launch_mock = AsyncMock()
     with (
         _streaming(_container_for(rom)),
-        patch("handler.streaming.launch.run_launch", run_launch_mock),
+        patch("handler.streaming.commands.launch"),
         patch("handler.streaming.webstation.firmware_payload") as payload,
     ):
-        r = client.post(
-            "/api/streaming/sessions",
-            json={"rom_id": rom.id},
-            headers=bearer(access_token),
-        )
+        r = _claim(client, access_token, rom.id)
 
     assert r.status_code == 202
     payload.assert_not_called()
-    assert run_launch_mock.call_args.kwargs["firmware"] is None
 
 
-def test_a_picked_disc_launch_still_carries_the_firmware(client, access_token):
-    """Booting a disc other than the first changes the rom path, not the
-    platform's firmware."""
-    platform = make_platform("dc")
-    rom = make_rom(platform, "dc-rom", fs_stem="dc")
-    _add_rom_file(rom, "Game (Disc 1).chd")
-    disc = _add_rom_file(rom, "Game (Disc 2).chd")
-    make_firmware(platform, "dc_boot.bin")
-    run_launch_mock = AsyncMock()
-    with (
-        _streaming(_tray_container(rom)),
-        patch("handler.streaming.launch.run_launch", run_launch_mock),
-    ):
-        r = _claim_disc(client, access_token, rom.id, disc.id)
+def _dc_flycast() -> ResolvedContainer:
+    return _resolved(_webstation(platforms={"dc": "flycast"}))
 
-    assert r.status_code == 202
-    kwargs = run_launch_mock.call_args.kwargs
-    assert kwargs["rom_path"] == f"{LIBRARY_BASE_PATH}/{disc.full_path}"
-    assert [entry["file_name"] for entry in kwargs["firmware"]] == ["dc_boot.bin"]
+
+def _activate_flycast(firmware: list[dict[str, Any]] | None) -> dict[str, Any]:
+    return webstation.activate(
+        _dc_flycast(),
+        session_id="s",
+        user=MagicMock(id=1, username="u"),
+        emulator="flycast",
+        rom={"id": 1, "name": "Game", "platform": "dc"},
+        firmware=firmware,
+    )
 
 
 def test_activate_leaves_the_firmware_key_off_when_there_is_no_list():
@@ -13648,14 +13634,7 @@ def test_activate_leaves_the_firmware_key_off_when_there_is_no_list():
     with patch(
         "handler.streaming.broker.request", return_value={"url": "/room/x"}
     ) as request:
-        webstation.activate(
-            _resolved(_webstation(platforms={"dc": "flycast"})),
-            session_id="s",
-            user=MagicMock(id=1, username="u"),
-            emulator="flycast",
-            rom={"id": 1, "name": "Game", "platform": "dc"},
-            firmware=None,
-        )
+        _activate_flycast(None)
 
     assert "firmware" not in request.call_args.kwargs["body"]
 
@@ -13669,19 +13648,12 @@ def _activate_with_report(
         "handler.streaming.broker.request",
         return_value={"url": "/room/x", "firmware": report},
     ):
-        _warnings_of(
-            caplog,
-            lambda: webstation.activate(
-                _resolved(_webstation(platforms={"dc": "flycast"})),
-                session_id="s",
-                user=MagicMock(id=1, username="u"),
-                emulator="flycast",
-                rom={"id": 1, "name": "Game", "platform": "dc"},
-                firmware=[],
-            ),
-            level,
-        )
+        _warnings_of(caplog, lambda: _activate_flycast([]), level)
     return [r for r in caplog.records if r.levelno >= level]
+
+
+def _counts_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if "broker firmware on" in r.getMessage()]
 
 
 def _report(**buckets: list[Any]) -> dict[str, list[Any]]:
@@ -13696,9 +13668,8 @@ def test_a_broker_report_with_failed_firmware_is_logged_as_a_warning(caplog):
 
     assert len(warnings) == 1
     message = warnings[0].getMessage()
-    container = _resolved(_webstation(platforms={"dc": "flycast"}))
     assert (
-        f"broker on {container.key} could not place 1 firmware file(s) for flycast"
+        f"broker on {_dc_flycast().key} could not place 1 firmware file(s) for flycast"
         in message
     )
     assert "dc_boot.bin" in message
@@ -13745,7 +13716,7 @@ def test_a_report_that_is_not_five_lists_is_warned_about(caplog, report):
     warnings = [r for r in records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "unreadable firmware report" in warnings[0].getMessage()
-    assert not [r for r in records if "broker firmware on" in r.getMessage()]
+    assert not _counts_lines(records)
 
 
 def test_failed_names_in_the_warning_are_quoted_and_cut_short(caplog):
@@ -13770,14 +13741,15 @@ def test_failed_names_in_the_warning_are_quoted_and_cut_short(caplog):
 
 
 def test_the_counts_line_names_only_the_report_buckets(caplog):
-    """Keys the broker adds beyond its five lists stay out of the log line."""
+    """Keys the broker adds beyond its five lists stay out of the log line, and
+    the full report is not repeated in the activation line."""
     records = _activate_with_report(
         caplog,
         {**_report(placed=["/config/dc_boot.bin"]), "x" * 300: [1, 2]},
         logging.INFO,
     )
 
-    lines = [r for r in records if "broker firmware on" in r.getMessage()]
+    lines = _counts_lines(records)
     assert len(lines) == 1
     assert lines[0].levelno == logging.INFO
     args = lines[0].args
@@ -13789,6 +13761,13 @@ def test_the_counts_line_names_only_the_report_buckets(caplog):
         "skipped": 0,
         "failed": 0,
     }
+    activated = [
+        r.getMessage()
+        for r in records
+        if r.getMessage().startswith("broker activated session")
+    ]
+    assert len(activated) == 1
+    assert "firmware" not in activated[0]
 
 
 def test_a_report_with_nothing_in_it_logs_at_debug_only(caplog):
@@ -13796,22 +13775,7 @@ def test_a_report_with_nothing_in_it_logs_at_debug_only(caplog):
     the counts still go to the debug log."""
     records = _activate_with_report(caplog, _report(), logging.DEBUG)
 
-    lines = [r for r in records if "broker firmware on" in r.getMessage()]
-    assert [r.levelno for r in lines] == [logging.DEBUG]
-
-
-def test_the_report_is_logged_as_counts_and_kept_off_the_activation_line(caplog):
-    """The info log carries the counts; the full report is not repeated in the
-    activation line."""
-    records = _activate_with_report(
-        caplog, _report(placed=["/config/dc_boot.bin"]), logging.INFO
-    )
-
-    messages = [r.getMessage() for r in records]
-    activated = [m for m in messages if m.startswith("broker activated session")]
-    assert len(activated) == 1
-    assert "firmware" not in activated[0]
-    assert len([m for m in messages if "broker firmware on" in m]) == 1
+    assert [r.levelno for r in _counts_lines(records)] == [logging.DEBUG]
 
 
 @pytest.mark.parametrize(
