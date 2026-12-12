@@ -36,21 +36,24 @@ SIGIL_EXTRACT_PLATFORM_SLUGS: Final[dict[str, str]] = {
     UPS.N64: "n64",
     UPS.GB: "gb",
     UPS.GBC: "gbc",
+    UPS.GBA: "gba",
 }
 
-# Sigil reads these titles but can't collect or restore their saves.
-_EXTRACT_ONLY_PLATFORM_SLUGS: Final = frozenset({UPS.XBOX, UPS.XBOX360})
+# Platforms whose save folder is named by the title id, so a title id only
+# rom-converto read (no sigil save target) still places the saves.
+_TITLE_ID_IS_SAVE_ID_PLATFORM_SLUGS: Final = frozenset({UPS.XBOX360})
 
-# The platforms sigil collects and restores saves for. Saturn and Sega CD saves
-# carry no title id, so sigil restores them without one.
+# The platforms sigil collects and restores saves for. Saturn, Sega CD, DS and
+# the Sega cartridge saves carry no title id, so sigil restores them without one.
 SIGIL_RESTORE_PLATFORM_SLUGS: Final[dict[str, str]] = {
-    **{
-        slug: sigil_slug
-        for slug, sigil_slug in SIGIL_EXTRACT_PLATFORM_SLUGS.items()
-        if slug not in _EXTRACT_ONLY_PLATFORM_SLUGS
-    },
+    **SIGIL_EXTRACT_PLATFORM_SLUGS,
     UPS.SATURN: "saturn",
     UPS.SEGACD: "segacd",
+    UPS.NDS: "nds",
+    UPS.GENESIS: "genesis",
+    UPS.SEGA32: "32x",
+    UPS.SMS: "sms",
+    UPS.GAMEGEAR: "gamegear",
 }
 
 # Cartridge platforms with no sigil converter, whose stored save is already the
@@ -61,12 +64,6 @@ NATIVE_SAVE_PLATFORM_SLUGS: Final = frozenset(
         UPS.FAMICOM,
         UPS.SNES,
         UPS.SFAM,
-        UPS.GENESIS,
-        UPS.SMS,
-        UPS.GAMEGEAR,
-        UPS.SEGA32,
-        UPS.GBA,
-        UPS.NDS,
     }
 )
 
@@ -291,11 +288,16 @@ class SigilService:
             field: (getattr(source, column) if source else None) or ""
             for column, field in _SIGIL_RESULT_COLUMNS.items()
         }
+        save_id = rom.save_target or (
+            rom.title_id
+            if rom.platform_slug in _TITLE_ID_IS_SAVE_ID_PLATFORM_SLUGS
+            else None
+        )
         return SigilGame(
             result=sigil.SigilResult.persisted(
                 platform=sigil_slug,
                 title_id=rom.title_id or "",
-                save_id=rom.save_target or "",
+                save_id=save_id or "",
                 **{**stored, "features": stored["features"] or 0},
             ),
             game_ids=tuple(game_ids),
