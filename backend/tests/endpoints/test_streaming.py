@@ -14962,7 +14962,7 @@ def test_swap_game_reports_an_unexpected_launch_error_as_failed(
         with (
             _swap_broker() as fake,
             patch(
-                "endpoints.streaming._plan_resume",
+                "endpoints.streaming._hydrate_saves",
                 new=AsyncMock(side_effect=RuntimeError("boom")),
             ),
             pytest.raises(RuntimeError, match="boom"),
@@ -14970,6 +14970,66 @@ def test_swap_game_reports_an_unexpected_launch_error_as_failed(
             _swap(client, access_token, "ps2", game_b.id)
     fake.swap_in.assert_not_called()
     assert fake.phases == ["saving", "launching", "failed"]
+
+
+def test_swap_game_lays_nothing_once_the_claim_ends_mid_swap(
+    client, access_token, admin_user
+):
+    """A teardown that takes the room during the swap-out leaves the container
+    to it: the next game's card and saves are never laid there."""
+    game_a = _rom_on("ps2")
+    game_b = _rom_on("ngc")
+    collection = _collection_of(admin_user, game_a, game_b)
+    station = _swap_station()
+    with _streaming(station):
+        _claim_webstation_ok(client, access_token, game_a.id)
+        _candidates(client, access_token, "ps2", collection.id)
+
+        def _released(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            _drain(station)
+            return {"game_id": "r1", "state_saved": False}
+
+        with (
+            _swap_broker() as fake,
+            patch("endpoints.streaming._hydrate_saves", new=AsyncMock()) as hydrate,
+        ):
+            fake.swap_out.side_effect = _released
+            r = _swap(client, access_token, "ps2", game_b.id)
+    assert r.status_code == 404, r.text
+    hydrate.assert_not_awaited()
+    fake.swap_in.assert_not_called()
+    assert fake.phases == ["saving", "failed"]
+
+
+def test_swap_game_refuses_an_unresumable_pick_before_stopping_the_game(
+    client, access_token, admin_user
+):
+    game_a = _rom_on("ps2")
+    game_b = _rom_on("ngc")
+    collection = _collection_of(admin_user, game_a, game_b)
+    station = _swap_station()
+    with _streaming(station):
+        _claim_webstation_ok(client, access_token, game_a.id)
+        _candidates(client, access_token, "ps2", collection.id)
+        before = _session_raw(station)
+        with (
+            _swap_broker() as fake,
+            patch(
+                "endpoints.streaming._plan_resume",
+                new=AsyncMock(
+                    side_effect=HTTPException(
+                        status_code=400,
+                        detail="This container cannot resume the picked state",
+                    )
+                ),
+            ),
+        ):
+            r = _swap(client, access_token, "ps2", game_b.id)
+        after = _session_raw(station)
+    assert r.status_code == 400
+    fake.swap_out.assert_not_called()
+    assert after == before
+    assert fake.phases == []
 
 
 def test_swap_game_refuses_a_slot_past_the_platform_ceiling(
@@ -15029,6 +15089,18 @@ def test_swap_candidates_refuse_a_non_host(
         _claim_webstation_ok(client, access_token, game_a.id)
         r = _candidates(client, viewer_access_token, "ps2", collection.id)
     assert r.status_code == 403
+
+
+def test_swap_candidates_hide_another_users_private_collection(
+    client, access_token, editor_user
+):
+    """Answered like a missing collection, so its id cannot be probed."""
+    game_a = _rom_on("ps2")
+    private = _collection_of(editor_user, game_a)
+    with _streaming(_swap_station()):
+        _claim_webstation_ok(client, access_token, game_a.id)
+        r = _candidates(client, access_token, "ps2", private.id)
+    assert r.status_code == 404
 
 
 def test_swap_candidates_reflect_a_game_added_after_the_first_call(

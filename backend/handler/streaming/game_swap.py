@@ -8,9 +8,12 @@ does after an exit, then the broker launches the next game into the same room
 the per-room swap lock, the picker's candidate reasons and the phase push.
 """
 
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Literal
+
+from redis.exceptions import WatchError
 
 from config import STREAMING_LAUNCH_TIMEOUT, STREAMING_SAVE_TIMEOUT
 from endpoints.responses.streaming import SwapPhasePayload
@@ -25,11 +28,11 @@ SwapPhase = Literal["saving", "launching", "ready", "failed"]
 # Why the picker greys a game out. Machine-readable, so the frontend words them.
 SwapRefusal = Literal["current_game", "not_on_this_station", "emulator_cannot_swap"]
 
-# One swap per room at a time. Held for the whole swap, so its TTL covers a
-# save, the pulls and a launch; a backend that dies mid-swap frees the room
-# once it lapses instead of locking the host out for good.
+# One swap per room at a time. The TTL covers a save, the pulls and two
+# launches (a refused default save boots again); a backend that dies mid-swap
+# frees the room once it lapses instead of locking the host out for good.
 _SWAP_LOCK_KEY_PREFIX = "romm:streaming:swapping:"
-_SWAP_LOCK_TTL_SECONDS = STREAMING_SAVE_TIMEOUT + STREAMING_LAUNCH_TIMEOUT + 120
+_SWAP_LOCK_TTL_SECONDS = STREAMING_SAVE_TIMEOUT + 2 * STREAMING_LAUNCH_TIMEOUT + 180
 
 
 @asynccontextmanager
@@ -40,12 +43,33 @@ async def swap_lock(session_key: str) -> AsyncIterator[bool]:
     case the caller must not touch the broker.
     """
     key = f"{_SWAP_LOCK_KEY_PREFIX}{session_key}"
-    entered = bool(await async_cache.set(key, "1", nx=True, ex=_SWAP_LOCK_TTL_SECONDS))
+    token = secrets.token_hex(8)
+    entered = bool(
+        await async_cache.set(key, token, nx=True, ex=_SWAP_LOCK_TTL_SECONDS)
+    )
     try:
         yield entered
     finally:
         if entered:
-            await async_cache.delete(key)
+            await _release(key, token)
+
+
+async def _release(key: str, token: str) -> None:
+    """Drop the lock while it is still ours, never a later swap's."""
+    async with async_cache.pipeline() as pipe:
+        await pipe.watch(key)
+        current = await pipe.get(key)
+        if isinstance(current, bytes):
+            current = current.decode()
+        if current != token:
+            await pipe.unwatch()
+            return
+        pipe.multi()
+        await pipe.delete(key)
+        try:
+            await pipe.execute()
+        except WatchError:
+            pass
 
 
 def entry_on_station(

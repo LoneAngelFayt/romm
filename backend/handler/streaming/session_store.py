@@ -102,7 +102,7 @@ class StreamingSession(TypedDict, total=False):
     # The broker's id for the game now running in the room, which names its
     # save archive. Absent for the room's first game, whose id is the room's
     # (`broker_session_id`); a game swapped in gets `<room>-g<n>`.
-    game_id: str
+    game_id: str | None
     # When the running game started, for its playtime; absent means the claim's.
     game_started_at: str
     # Between a swap-out and a successful swap-in: the room is up, no game runs.
