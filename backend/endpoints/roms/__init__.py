@@ -105,6 +105,7 @@ from handler.metadata import (
     meta_csdb_handler,
     meta_demozoo_handler,
     meta_flashpoint_handler,
+    meta_gog_handler,
     meta_hltb_handler,
     meta_igdb_handler,
     meta_launchbox_handler,
@@ -342,6 +343,8 @@ class RomUpdateForm(BaseModel):
     """CSDb release ID."""
     steam_id: str | None = None
     """Steam app ID."""
+    gog_id: str | None = None
+    """GOG product ID."""
     libretro_id: str | None = None
     """Libretro thumbnail ID."""
     raw_igdb_metadata: str | None = None
@@ -366,6 +369,8 @@ class RomUpdateForm(BaseModel):
     """Raw CSDb metadata, as a JSON string."""
     raw_steam_metadata: str | None = None
     """Raw Steam metadata, as a JSON string."""
+    raw_gog_metadata: str | None = None
+    """Raw GOG metadata, as a JSON string."""
     raw_manual_metadata: str | None = None
     """Raw manual metadata, as a JSON string."""
     name: str | None = None
@@ -1338,6 +1343,9 @@ def get_rom_by_metadata_provider(
     steam_id: Annotated[
         int | None, Query(description="Steam app ID to search by")
     ] = None,
+    gog_id: Annotated[
+        int | None, Query(description="GOG product ID to search by")
+    ] = None,
 ) -> DetailedRomSchema:
     """Retrieve a rom by metadata ID."""
 
@@ -1352,6 +1360,7 @@ def get_rom_by_metadata_provider(
         and not flashpoint_id
         and not hltb_id
         and not steam_id
+        and not gog_id
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1369,6 +1378,8 @@ def get_rom_by_metadata_provider(
         flashpoint_id=flashpoint_id,
         hltb_id=hltb_id,
         steam_id=steam_id,
+        gog_id=gog_id,
+        visibility=get_rom_visibility_filter(request),
     )
     rom = visible_rom_or_404(request, rom, "ROM not found with given metadata IDs")
 
@@ -2135,6 +2146,9 @@ _MATCH_REFETCHES: Final = (
         MetadataSource.STEAM, lambda _rom, i: meta_steam_handler.get_rom_by_id(i)
     ),
     _MatchRefetch(
+        MetadataSource.GOG, lambda rom, i: meta_gog_handler.get_rom_by_id(rom, i)
+    ),
+    _MatchRefetch(
         MetadataSource.IGDB, lambda rom, i: meta_igdb_handler.get_rom_by_id(rom, i)
     ),
     _MatchRefetch(
@@ -2492,10 +2506,11 @@ async def update_rom(
     # A changed or cleared match changes which provider supplies shared media.
     rematched = False
     pending_media: dict[str, dict[str, Any] | None] = {}
-    for id_key, column in (
-        ("ss_id", "ss_metadata"),
-        ("launchbox_id", "launchbox_metadata"),
-    ):
+    for column, source, _ in MEDIA_PROVIDERS:
+        id_key = RESCAN_RULES[MetadataSource(source)].id_field
+        # A gamelist match can't be edited.
+        if id_key not in cleaned_data:
+            continue
         if _match_changed(rom, cleaned_data, id_key):
             rematched = True
             pending_media[column] = cleaned_data.get(column)

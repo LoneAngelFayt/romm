@@ -4431,14 +4431,16 @@ class DBRomsHandler(DBBaseHandler):
         pouet_id: int | None = None,
         csdb_id: int | None = None,
         steam_id: int | None = None,
+        gog_id: int | None = None,
         *,
+        visibility: RomVisibilityFilter,
         query: RomSelect = INJECTED_ROM_QUERY,
         session: Session = INJECTED_SESSION,
     ) -> Rom | None:
         """
         Get a ROM by any metadata ID.
 
-        Returns the first ROM that matches any of the provided metadata IDs.
+        Returns the first visible ROM that matches any of the provided metadata IDs.
         """
         # Build filters for non-nil IDs
         filters = [
@@ -4457,6 +4459,7 @@ class DBRomsHandler(DBBaseHandler):
                 (pouet_id, Rom.pouet_id),
                 (csdb_id, Rom.csdb_id),
                 (steam_id, Rom.steam_id),
+                (gog_id, Rom.gog_id),
             ]
             if value is not None
         ]
@@ -4465,7 +4468,9 @@ class DBRomsHandler(DBBaseHandler):
             return None
 
         # Return the first ROM matching any of the provided metadata IDs
-        return session.scalar(query.filter(or_(*filters)).limit(1))
+        return session.scalar(
+            query.filter(or_(*filters), *visibility.clauses()).limit(1)
+        )
 
     @begin_session
     @with_details
