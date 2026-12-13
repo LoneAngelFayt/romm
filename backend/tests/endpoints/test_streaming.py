@@ -15086,11 +15086,31 @@ def test_swap_game_needs_a_collection_picked_first(client, access_token):
     fake.swap_out.assert_not_called()
 
 
+def _run_queued_pulls(queue: MagicMock) -> list[dict[str, Any]]:
+    """Run each exit save pull queued so far to the end, then forget them.
+
+    The autouse stub spawns a pull on the test client's loop, which keeps
+    running after the response is back, so a test that reads what a pull filed
+    runs it itself, inside the patches the pull has to see.
+
+    Returns:
+        The kwargs each pull ran with, in queue order.
+    """
+    ran = []
+    for call in queue.enqueue.call_args_list:
+        (func,) = call.args
+        asyncio.run(func(**call.kwargs["kwargs"]))
+        ran.append(call.kwargs["kwargs"])
+    queue.enqueue.reset_mock()
+    return ran
+
+
 def test_exit_after_a_swap_files_the_second_games_archive_under_its_rom(
-    client, access_token, admin_user
+    client, access_token, admin_user, exit_pull_queue
 ):
     """Game A's archive was left on the container (a failed upload), so the
     final exit's pull must take B's `-g1` archive only and file it under B."""
+    exit_pull_queue.enqueue.side_effect = None
     game_a = _rom_on("ps2")
     game_b = _rom_on("ngc")
     collection = _collection_of(admin_user, game_a, game_b)
@@ -15107,6 +15127,8 @@ def test_exit_after_a_swap_files_the_second_games_archive_under_its_rom(
             patch("handler.streaming.webstation.exports", return_value=[]),
         ):
             assert _swap(client, access_token, "ps2", game_b.id).status_code == 200
+            swap_pulls = _run_queued_pulls(exit_pull_queue)
+        assert [p["broker_session"] for p in swap_pulls] == [room]
         assert json.loads(_session_raw(station))["game_id"] == f"{room}-g1"
         listing = [
             {"name": f"{room}-1700000000.zip"},
@@ -15136,5 +15158,7 @@ def test_exit_after_a_swap_files_the_second_games_archive_under_its_rom(
                 json={},
                 headers=bearer(access_token),
             )
-    assert r.status_code == 200, r.text
+            assert r.status_code == 200, r.text
+            exit_pulls = _run_queued_pulls(exit_pull_queue)
+    assert [p["broker_session"] for p in exit_pulls] == [f"{room}-g1"]
     assert stored == [(game_b.id, f"{room}-g1-1700000100.zip".encode())]
