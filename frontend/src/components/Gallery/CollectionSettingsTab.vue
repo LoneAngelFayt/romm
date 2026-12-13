@@ -34,6 +34,7 @@ import { computed, inject, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import CollectionMosaic from "@/components/Collections/CollectionMosaic.vue";
 import type { Kind as CollectionKind } from "@/components/Collections/CollectionTile.vue";
+import CollectionEditorsSection from "@/components/Gallery/CollectionEditorsSection.vue";
 import DangerZone from "@/components/shared/DangerZone.vue";
 import VisibilitySwitch from "@/components/shared/VisibilitySwitch.vue";
 import { useEmitterEvent } from "@/composables/useEmitterEvent";
@@ -473,6 +474,14 @@ async function setVisibility(next: boolean) {
           </RButton>
         </div>
       </div>
+    </section>
+
+    <!-- Owner only: who else may add and remove games. Favorites cannot be shared. -->
+    <section
+      v-if="kind === 'regular' && isOwner && !collection.is_favorite"
+      class="r-coll-set__section"
+    >
+      <CollectionEditorsSection :collection="collection as Collection" />
     </section>
 
     <!-- Smart collection: filter criteria (read-only). -->

@@ -29,6 +29,7 @@ import { useI18n } from "vue-i18n";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import type { SaveSchema, UserStateSchema } from "@/__generated__";
 import AssetPreview from "@/components/Player/AssetPreview.vue";
+import GameSwapDialog from "@/components/Player/GameSwapDialog.vue";
 import MemoryCardImportDialog from "@/components/Player/MemoryCardImportDialog.vue";
 import MemoryCardPicker from "@/components/Player/MemoryCardPicker.vue";
 import SaveDataPanel from "@/components/Player/SaveDataPanel.vue";
@@ -81,6 +82,7 @@ import streamingApi, {
   type MemoryCardImportDetail,
   type StreamStatePicks,
   type StreamingContainer,
+  type SwapPhase,
 } from "@/services/api/streaming";
 import storeAuth from "@/stores/auth";
 import storeGalleryRoms from "@/stores/galleryRoms";
@@ -92,6 +94,7 @@ import {
   useStreamingStore,
 } from "@/stores/streaming";
 import { emulatorKey } from "@/utils/assets";
+import { errorMessage as errorDetail } from "@/utils/errorMessage";
 import {
   ALL_DISCS,
   bootDiscId,
@@ -119,6 +122,12 @@ const { modality } = useInputModality();
 const playSession = usePlaySession();
 
 const rom = ref<DetailedRom | null>(null);
+// The platform the session routes are keyed by. A swap to another platform's
+// game moves it even when the new rom's details fail to load.
+const swappedPlatform = ref<string | null>(null);
+const sessionPlatform = computed(
+  () => swappedPlatform.value ?? rom.value?.platform_slug ?? "",
+);
 const playerState = ref<PlayerState>("idle");
 const errorType = ref<ErrorType>(null);
 const errorMessage = ref<string>("");
@@ -257,7 +266,7 @@ const container = computed(
   () =>
     heldContainer.value ??
     (rom.value
-      ? streamingStore.containerForPlatform(rom.value.platform_slug)
+      ? streamingStore.containerForPlatform(sessionPlatform.value)
       : null),
 );
 
@@ -603,7 +612,7 @@ const presence = useActivityPresence(
     try {
       await handleSessionStatus(
         await streamingStore.heartbeatSession(
-          rom.value.platform_slug,
+          sessionPlatform.value,
           claimedContainer.value,
           claimedAt.value,
         ),
@@ -646,7 +655,7 @@ async function handleSessionStatus(
   // The socket push arrives per-user, not per-platform (one room for every
   // stream the account touches), so a stale event for a different platform
   // must not tear down the one actually on screen.
-  if (rom.value && status.platform !== rom.value.platform_slug) return;
+  if (rom.value && status.platform !== sessionPlatform.value) return;
 
   if (status.status === "active") {
     await enterRunningSession(status);
@@ -745,7 +754,7 @@ async function pollSessionStatus(): Promise<void> {
   sessionPollInFlight = true;
   try {
     const status = await streamingStore.fetchSessionStatus(
-      rom.value.platform_slug,
+      sessionPlatform.value,
       stamp,
     );
     if (stamp !== claimedAt.value) return;
@@ -906,7 +915,7 @@ function focusStream(): void {
 // path is what is left for cross-origin containers, and it stays debounced so
 // the broker only hears the value once it settles.
 const sendVolumeToBroker = useDebounceFn((level: number) => {
-  const platform = rom.value?.platform_slug;
+  const platform = sessionPlatform.value;
   if (platform)
     streamingApi
       .setVolume(platform, level, claimedContainer.value, claimedAt.value)
@@ -924,7 +933,7 @@ function toggleMute(): void {
   isMuted.value = !isMuted.value;
   if (stage.value?.postToStream({ type: "setMute", value: isMuted.value }))
     return;
-  const platform = rom.value?.platform_slug;
+  const platform = sessionPlatform.value;
   if (platform)
     streamingApi
       .setMute(platform, isMuted.value, claimedContainer.value, claimedAt.value)
@@ -953,7 +962,7 @@ async function onPlay(cardImport?: MemoryCardImport): Promise<void> {
     playerState.value = "error";
     errorType.value = "not_configured";
     errorMessage.value = t("play.stream-error-not-configured", {
-      platform: rom.value.platform_slug,
+      platform: sessionPlatform.value,
     });
     errorHint.value = t("play.error-hint-not-configured");
     return;
@@ -989,7 +998,7 @@ async function onPlay(cardImport?: MemoryCardImport): Promise<void> {
   try {
     if (isJoining) {
       const joined = await streamingStore.joinSession(
-        rom.value.platform_slug,
+        sessionPlatform.value,
         joinContainer,
       );
       await flourish;
@@ -1021,7 +1030,7 @@ async function onPlay(cardImport?: MemoryCardImport): Promise<void> {
       holdsClaim.value = true;
       // Every exit path ran before there was a claim to hand back.
       if ((playerState.value as PlayerState) === "exited") {
-        await handBackClaim(rom.value.platform_slug);
+        await handBackClaim(sessionPlatform.value);
         return;
       }
       const endedEarly = earlyNotices.splice(0).find(isOurClaim);
@@ -1094,7 +1103,7 @@ async function onPlay(cardImport?: MemoryCardImport): Promise<void> {
       } else {
         errorType.value = "not_configured";
         errorMessage.value = t("play.stream-error-not-configured", {
-          platform: rom.value?.platform_slug ?? "",
+          platform: sessionPlatform.value,
         });
         errorHint.value = t("play.error-hint-not-configured");
       }
@@ -1138,7 +1147,7 @@ async function performStop(): Promise<void> {
       // This is the deliberate way out without saving, so no state is written.
       // The in-game save data still travels back either way.
       const released = await streamingStore.releaseSession(
-        rom.value?.platform_slug ?? "",
+        sessionPlatform.value,
         false,
         claimedContainer.value,
         claimedAt.value,
@@ -1180,7 +1189,7 @@ async function performSaveAndExit(): Promise<void> {
   let released = false;
   try {
     const result = await streamingStore.saveAndExit(
-      rom.value.platform_slug,
+      sessionPlatform.value,
       capabilities.value.autosaveSlot,
       true,
       claimedContainer.value,
@@ -1193,7 +1202,7 @@ async function performSaveAndExit(): Promise<void> {
       // fall back to a plain release so the container is freed before the
       // player is marked exited.
       released = await streamingStore.releaseSession(
-        rom.value.platform_slug,
+        sessionPlatform.value,
         true,
         claimedContainer.value,
         claimedAt.value,
@@ -1229,7 +1238,7 @@ async function handleSaveState(): Promise<void> {
   isSavingState.value = true;
   try {
     await streamingApi.saveState(
-      rom.value.platform_slug,
+      sessionPlatform.value,
       streamSlot.value,
       claimedContainer.value,
       claimedAt.value,
@@ -1248,7 +1257,7 @@ async function handleLoadState(): Promise<void> {
   isLoadingState.value = true;
   try {
     await streamingApi.loadState(
-      rom.value.platform_slug,
+      sessionPlatform.value,
       streamSlot.value,
       claimedContainer.value,
       claimedAt.value,
@@ -1266,12 +1275,111 @@ function openDiscSwap(): void {
   showDiscSwap.value = true;
 }
 
+// ── In-session game swap ───────────────────────────────────────────
+// The host changes the game inside the same room. Progress arrives as
+// `streaming:swap-phase`; the answer to the request lands once the new game
+// is up.
+const showGameSwap = ref(false);
+const swapPhase = ref<SwapPhase["phase"] | null>(null);
+const isSwappingGame = computed(
+  () => swapPhase.value === "saving" || swapPhase.value === "launching",
+);
+
+async function followSwappedRom(
+  romId: number,
+  platform?: string | null,
+): Promise<void> {
+  // The session routes follow the new game's platform even if its details
+  // cannot be loaded.
+  if (platform) swappedPlatform.value = platform;
+  if (rom.value?.id === romId) return;
+  try {
+    const { data } = await romApi.getRom({ romId });
+    rom.value = data;
+  } catch {
+    // The room runs the new game either way; only the title stays stale.
+  }
+}
+
+let swapClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Lets the end state show for a beat, then clears the overlay. Both the
+// socket push and the request's answer call this, so a missed push cannot
+// leave the overlay up.
+function finishSwapPhase(phase: "ready" | "failed"): void {
+  swapPhase.value = phase;
+  if (swapClearTimer) clearTimeout(swapClearTimer);
+  swapClearTimer = setTimeout(() => {
+    swapClearTimer = null;
+    if (swapPhase.value === phase) swapPhase.value = null;
+  }, 1500);
+}
+
+onBeforeUnmount(() => {
+  if (swapClearTimer) clearTimeout(swapClearTimer);
+});
+
+// Set when the socket already told the host about this swap's failure.
+let swapFailureShown = false;
+
+useSocketEvent<SwapPhase>("streaming:swap-phase", (payload) => {
+  if (!isOurClaim(payload)) return;
+  if (payload.phase === "ready") {
+    if (payload.rom_id != null) {
+      void followSwappedRom(payload.rom_id, payload.platform);
+    }
+    finishSwapPhase("ready");
+    return;
+  }
+  if (payload.phase === "failed") {
+    swapFailureShown = true;
+    snackbar.error(payload.detail || t("play.swap-game-failed"), {
+      timeout: 6000,
+    });
+    finishSwapPhase("failed");
+    return;
+  }
+  swapPhase.value = payload.phase;
+});
+
+async function handleSwapGame(romId: number): Promise<void> {
+  if (!rom.value || isSwappingGame.value) return;
+  swapPhase.value = "saving";
+  swapFailureShown = false;
+  try {
+    const { data } = await streamingApi.swapGame(
+      sessionPlatform.value,
+      romId,
+      claimedContainer.value,
+      claimedAt.value,
+    );
+    showGameSwap.value = false;
+    void followSwappedRom(data.rom_id, data.platform);
+    finishSwapPhase("ready");
+  } catch (err) {
+    console.error("[streaming] Could not swap game:", err);
+    if (!isAxiosError(err) || !err.response) {
+      // No answer (network error or timeout): the swap may still be running.
+      // The streaming:swap-phase pushes decide how it ends.
+      return;
+    }
+    if (swapFailureShown) {
+      swapFailureShown = false;
+      return;
+    }
+    swapPhase.value = null;
+    snackbar.error(errorDetail(err, t("play.swap-game-failed")), {
+      timeout: 6000,
+    });
+  }
+}
+
 async function handleSwapDisc(): Promise<void> {
   if (!rom.value || selectedDisc.value === null || isSwappingDisc.value) return;
   isSwappingDisc.value = true;
   try {
     await streamingApi.swapDisc(
-      rom.value.platform_slug,
+      sessionPlatform.value,
       selectedDisc.value,
       claimedContainer.value,
       claimedAt.value,
@@ -1290,7 +1398,8 @@ const stateActionBusy = computed(
     isSavingState.value ||
     isLoadingState.value ||
     isSavingAndExiting.value ||
-    isSwappingDisc.value,
+    isSwappingDisc.value ||
+    isSwappingGame.value,
 );
 
 // ── Navigation ─────────────────────────────────────────────────────
@@ -1378,7 +1487,7 @@ function onPageHide(): void {
     playerState.value = "exited";
     return;
   }
-  const platform = rom.value?.platform_slug ?? "";
+  const platform = sessionPlatform.value;
   if (playerState.value === "playing") {
     streamingStore.saveAndExitKeepalive(
       platform,
@@ -1449,7 +1558,7 @@ onBeforeUnmount(() => {
     // Navigation away while a game is active: fire save+kill in the
     // broker background so navigation is never held up.
     void streamingStore.saveAndExit(
-      rom.value?.platform_slug ?? "",
+      sessionPlatform.value,
       capabilities.value.autosaveSlot,
       false,
       claimedContainer.value,
@@ -1459,7 +1568,7 @@ onBeforeUnmount(() => {
     // Nothing is running, so there is nothing worth a state: asking for one
     // here would only file whatever the last session left in the slot.
     void streamingStore.releaseSession(
-      rom.value?.platform_slug ?? "",
+      sessionPlatform.value,
       false,
       claimedContainer.value,
       claimedAt.value,
@@ -1800,6 +1909,17 @@ onBeforeUnmount(() => {
         </template>
 
         <RButton
+          v-if="!isJoining"
+          class="r-stream__swap-game"
+          icon="mdi-swap-horizontal"
+          variant="text"
+          density="compact"
+          :tooltip="t('play.stream-swap-game')"
+          :loading="isSwappingGame"
+          :disabled="stateActionBusy"
+          @click="showGameSwap = true"
+        />
+        <RButton
           v-if="canSwapDisc"
           icon="mdi-disc"
           variant="text"
@@ -1854,6 +1974,27 @@ onBeforeUnmount(() => {
         />
       </template>
     </StreamStage>
+
+    <!-- The host's own tabs; the room page shows its own overlay to everyone else. -->
+    <div
+      v-if="swapPhase"
+      class="r-stream__swap-overlay"
+      role="status"
+      aria-live="polite"
+    >
+      <RSpinner v-if="isSwappingGame" :size="32" />
+      <span>{{ t(`play.swap-phase-${swapPhase}`) }}</span>
+    </div>
+
+    <GameSwapDialog
+      v-if="rom && !isJoining"
+      v-model="showGameSwap"
+      :platform="sessionPlatform"
+      :container="claimedContainer"
+      :claimed-at="claimedAt"
+      :busy="isSwappingGame"
+      @swap="handleSwapGame"
+    />
 
     <!-- One-time prompt for the card the container was already holding.
          Answering it retries the claim; cancelling goes back. -->
@@ -2293,6 +2434,19 @@ onBeforeUnmount(() => {
 }
 
 /* ── Exit dialog ─────────────────────────────────────────── */
+.r-stream__swap-overlay {
+  position: fixed;
+  inset: var(--r-stage-inset);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: color-mix(in srgb, var(--r-color-canvas-bg) 80%, transparent);
+  color: var(--r-color-fg);
+  pointer-events: none;
+}
 .r-stream__exit-text {
   margin: 0;
   font-size: var(--r-font-size-sm);

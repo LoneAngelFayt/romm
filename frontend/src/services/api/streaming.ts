@@ -25,7 +25,10 @@ import type {
   StreamingConfigSchema,
   StreamingContainerSchema,
   StreamStatePicksSchema,
+  SwapCandidateSchema,
+  SwapCandidatesResponse,
   SwapDiscResponse,
+  SwapGameResponse,
   VolumeResponse,
 } from "@/__generated__";
 import api, { keepaliveHeaders } from "@/services/api";
@@ -54,6 +57,25 @@ export type AdminStreamingContainer = AdminContainerSchema;
 export type DesktopSession = DesktopSessionSchema;
 export type SessionTermination = SessionTerminationSchema;
 export type SessionStatus = SessionStatusSchema;
+export type SwapCandidate = SwapCandidateSchema;
+
+/** `streaming:swap-phase`: how far the host's game swap has got. */
+export interface SwapPhase {
+  platform: string;
+  container: string;
+  claimed_at: string;
+  phase: "saving" | "launching" | "ready" | "failed";
+  rom_id?: number | null;
+  rom_name?: string | null;
+  detail?: string | null;
+}
+
+/** `collection:updated`, pushed to the owner and every editor. */
+export interface CollectionUpdated {
+  collection_id: number;
+  rom_ids_added?: number[];
+  rom_ids_removed?: number[];
+}
 export type JoinableSession = JoinableSessionSchema;
 export type JoinedSession = JoinedSessionSchema;
 
@@ -259,6 +281,46 @@ async function swapDisc(
   );
 }
 
+/** The collection's games read live, each with whether the room can swap to it. */
+async function swapCandidates(
+  platform: string,
+  collectionId: number,
+  container?: string | null,
+  claimedAt?: string | null,
+) {
+  return api.get<SwapCandidatesResponse>(
+    `/streaming/sessions/${platform}/swap-candidates`,
+    {
+      params: {
+        collection_id: collectionId,
+        ...claimParams(container, claimedAt),
+      },
+    },
+  );
+}
+
+const SWAP_GAME_TIMEOUT_MS = 15 * 60 * 1000;
+
+/** Changes the running room's game. Progress follows on the socket as
+ *  `streaming:swap-phase`; the answer lands once the new game is up. */
+async function swapGame(
+  platform: string,
+  romId: number,
+  container?: string | null,
+  claimedAt?: string | null,
+) {
+  return api.post<SwapGameResponse>(
+    `/streaming/sessions/${platform}/swap-game`,
+    { rom_id: romId },
+    // Save plus launch can take 45 s + 600 s on the backend; give it more.
+    // A request that dies without an answer is not a failed swap.
+    {
+      params: claimParams(container, claimedAt),
+      timeout: SWAP_GAME_TIMEOUT_MS,
+    },
+  );
+}
+
 async function adminListSessions() {
   return api.get<AdminSessionsResponse>("/streaming/sessions");
 }
@@ -338,6 +400,8 @@ export default {
   saveState,
   loadState,
   swapDisc,
+  swapCandidates,
+  swapGame,
   adminListSessions,
   adminListContainers,
   claimDesktop,

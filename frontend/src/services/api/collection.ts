@@ -171,6 +171,13 @@ async function removeRomsFromCollection(
   });
 }
 
+/** Replaces the collection's editors. Owner only; the owner's own id is ignored. */
+async function setCollectionEditors(collectionId: number, userIds: number[]) {
+  return api.put<Collection>(`/collections/${collectionId}/editors`, {
+    user_ids: userIds,
+  });
+}
+
 async function deleteCollection({ collection }: { collection: Collection }) {
   return api.delete(`/collections/${collection.id}`);
 }
@@ -204,6 +211,7 @@ async function setSmartCollectionVisibility({
 }
 
 export default {
+  setCollectionEditors,
   createCollection,
   createSmartCollection,
   getCollections,
