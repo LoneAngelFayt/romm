@@ -606,6 +606,18 @@ def join(container: ResolvedContainer, user: User) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
+# What the broker's exit answers with 409 when it holds no session, which is
+# what a container restarted under a claim looks like.
+_NO_SESSION_DETAIL = "no active session"
+# An exit report meaning nothing ran: no state was captured, and nothing is
+# left writing one, so the caller has no state to pull.
+NO_SESSION_EXIT: dict[str, Any] = {
+    "status": "no_session",
+    "state_saved": False,
+    "state_slot": None,
+}
+
+
 def exit_session(
     container: ResolvedContainer, slot: int, save: bool = True
 ) -> dict[str, Any] | None:
@@ -616,13 +628,36 @@ def exit_session(
     what says whether a state is wanted at all.
     """
     query = f"?slot={slot}" + ("" if save else "&save=0")
-    body = broker.request_safe(
-        container,
-        container.protocol.session_route(f"/exit{query}"),
-        "exit",
-        timeout=STREAMING_SAVE_TIMEOUT,
-    )
+    try:
+        body = broker.request(
+            container,
+            container.protocol.session_route(f"/exit{query}"),
+            timeout=STREAMING_SAVE_TIMEOUT,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409 and _is_no_session(broker.broker_error_body(exc)):
+            log.info("broker had no session to exit, treating it as already ended")
+            return dict(NO_SESSION_EXIT)
+        log.warning("broker exit failed, %s", exc)
+        exc.close()
+        return None
+    except Exception as exc:
+        log.warning("broker exit failed, %s", exc)
+        return None
     return body if isinstance(body, dict) else None
+
+
+def _is_no_session(error_body: str) -> bool:
+    """Whether a 409 from exit means the broker holds no session at all.
+
+    The other 409 exit answer (an operation in progress) leaves the game
+    running, so only this exact detail counts as already ended.
+    """
+    try:
+        parsed = json.loads(error_body)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("detail") == _NO_SESSION_DETAIL
 
 
 def upload_archive(
